@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { useParams, useSearch, useLocation } from "wouter";
 import { Layout } from "@/components/Layout";
+import { getSavedPaginationProgress, savePaginationProgress } from "@/lib/pagination-progress";
 import {
   useMyanmarVideos,
   MYANMAR_SITES,
@@ -51,13 +52,17 @@ export default function MyanmarFeed() {
   const { site: routeSite } = useParams<{ site?: string }>();
   const activeSite: MyanmarSite = isMyanmarSite(routeSite) ? routeSite : "buumal";
   const basePath = activeSite === "buumal" ? "/myanmar" : `/myanmar/${activeSite}`;
+  const feedKey = `myanmar_${activeSite}`;
   const [, setLocation] = useLocation();
   const searchString = useSearch();
 
   const queryParams = new URLSearchParams(searchString);
   const initialCategory = queryParams.get("category") || "All";
   const initialTag = queryParams.get("tag") || "All";
-  const initialPage = parseInt(queryParams.get("page") || "1", 10);
+  const savedMyanmarPage = getSavedPaginationProgress(feedKey);
+  const initialPage = queryParams.has("page")
+    ? parseInt(queryParams.get("page") || "1", 10)
+    : (savedMyanmarPage > 1 ? savedMyanmarPage : 1);
   const initialSort = (queryParams.get("sort") as MyanmarSortOption) || "newest";
   const initialSearch = queryParams.get("q") || "";
 
@@ -88,12 +93,28 @@ export default function MyanmarFeed() {
   }, []);
 
   useEffect(() => {
+    savePaginationProgress(feedKey, currentPage);
+  }, [feedKey, currentPage]);
+
+  // Sync state if URL query params change externally (browser back/forward)
+  useEffect(() => {
+    const params = new URLSearchParams(searchString);
+    const p = parseInt(params.get("page") || "1", 10);
+    if (p > 0 && p !== currentPage) {
+      setCurrentPage(p);
+    }
+  }, [searchString]);
+
+  useEffect(() => {
     const timer = setTimeout(() => {
-      setDebouncedSearch(searchQuery);
-      if (searchQuery !== debouncedSearch) setCurrentPage(1);
+      if (searchQuery !== debouncedSearch) {
+        setDebouncedSearch(searchQuery);
+        setCurrentPage(1);
+        savePaginationProgress(feedKey, 1);
+      }
     }, 350);
     return () => clearTimeout(timer);
-  }, [searchQuery, debouncedSearch]);
+  }, [searchQuery, debouncedSearch, feedKey]);
 
   const updateURL = useCallback(
     (page: number, cat: string, tag: string, sort: MyanmarSortOption, q: string) => {
@@ -113,6 +134,7 @@ export default function MyanmarFeed() {
     setActiveCategory("All");
     setActiveTag("All");
     setCurrentPage(1);
+    savePaginationProgress(`myanmar_${siteKey}`, 1);
     setSearchQuery("");
     setDebouncedSearch("");
     setLocation(siteKey === "buumal" ? "/myanmar" : `/myanmar/${siteKey}`);
@@ -122,6 +144,7 @@ export default function MyanmarFeed() {
     setActiveCategory(tabId);
     setActiveTag(tabId);
     setCurrentPage(1);
+    savePaginationProgress(feedKey, 1);
     updateURL(1, tabId, tabId, activeSort, debouncedSearch);
   };
 
@@ -129,6 +152,7 @@ export default function MyanmarFeed() {
     setActiveSort(sortId);
     setSortOpen(false);
     setCurrentPage(1);
+    savePaginationProgress(feedKey, 1);
     updateURL(1, activeCategory, activeTag, sortId, debouncedSearch);
   };
 

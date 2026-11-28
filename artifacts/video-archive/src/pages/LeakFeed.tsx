@@ -1,6 +1,7 @@
 import { useState, useRef, useEffect, useCallback } from "react";
 import { Link, useLocation, useParams, useSearch } from "wouter";
 import { Layout } from "@/components/Layout";
+import { getSavedPaginationProgress, savePaginationProgress } from "@/lib/pagination-progress";
 import {
   useScrapedVideos,
   VIRAL_MMS_SITES,
@@ -59,6 +60,7 @@ export default function LeakFeed() {
   const { site: routeSite } = useParams<{ site?: string }>();
   const activeSite: ViralMmsSite = isViralMmsSite(routeSite) ? routeSite : "mmsvibex";
   const feedBasePath = activeSite === "mmsvibex" ? "/leak" : `/leak/${activeSite}`;
+  const feedKey = `leak_${activeSite}`;
   const [location, setLocation] = useLocation();
   const searchString = useSearch();
 
@@ -66,7 +68,10 @@ export default function LeakFeed() {
   const queryParams = new URLSearchParams(searchString);
   const initialCategory = queryParams.get("category") || "viral-mms";
   const initialTag = queryParams.get("tag") || "All";
-  const initialPage = parseInt(queryParams.get("page") || "1", 10);
+  const savedLeakPage = getSavedPaginationProgress(feedKey);
+  const initialPage = queryParams.has("page")
+    ? parseInt(queryParams.get("page") || "1", 10)
+    : (savedLeakPage > 1 ? savedLeakPage : 1);
   const initialSort = (queryParams.get("sort") as ScrapedSortOption) || "newest";
   const initialSearch = queryParams.get("q") || "";
 
@@ -115,17 +120,22 @@ export default function LeakFeed() {
     setDebouncedSearch(q);
   }, [searchString]);
 
+  useEffect(() => {
+    savePaginationProgress(feedKey, currentPage);
+  }, [feedKey, currentPage]);
+
   // Debounce search input and keep URL in sync
   useEffect(() => {
     const timer = setTimeout(() => {
       setDebouncedSearch(searchQuery);
       if (searchQuery !== initialSearch) {
         setCurrentPage(1);
+        savePaginationProgress(feedKey, 1);
         updateQueryParams(activeCategory, activeTag, 1, activeSort, searchQuery);
       }
     }, 400);
     return () => clearTimeout(timer);
-  }, [searchQuery, initialSearch, activeCategory, activeTag, activeSort, updateQueryParams]);
+  }, [searchQuery, initialSearch, activeCategory, activeTag, activeSort, updateQueryParams, feedKey]);
 
   // Sync Document Title for SEO
   useEffect(() => {
@@ -145,6 +155,7 @@ export default function LeakFeed() {
   const handleTagClick = (tag: string) => {
     setActiveTag(tag);
     setCurrentPage(1);
+    savePaginationProgress(feedKey, 1);
     updateQueryParams(activeCategory, tag, 1, activeSort, debouncedSearch);
   };
 
@@ -152,6 +163,7 @@ export default function LeakFeed() {
     setActiveSort(sort);
     setSortOpen(false);
     setCurrentPage(1);
+    savePaginationProgress(feedKey, 1);
     updateQueryParams(activeCategory, activeTag, 1, sort, debouncedSearch);
   };
 
@@ -159,6 +171,7 @@ export default function LeakFeed() {
     setSearchQuery("");
     setDebouncedSearch("");
     setCurrentPage(1);
+    savePaginationProgress(feedKey, 1);
     updateQueryParams(activeCategory, activeTag, 1, activeSort, "");
   };
 

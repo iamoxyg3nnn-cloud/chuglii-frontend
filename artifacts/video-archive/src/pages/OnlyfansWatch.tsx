@@ -1,5 +1,6 @@
-import { useRef, useState, useEffect, useMemo } from "react";
-import { useParams, Link } from "wouter";
+import { useRef, useState, useEffect, useMemo, useCallback } from "react";
+import { useParams, Link, useLocation } from "wouter";
+import { getSavedFeedUrl, handleSmartBack } from "@/lib/pagination-progress";
 import { Layout } from "@/components/Layout";
 import { VideoPlayer } from "@/components/VideoPlayer";
 import { HlsVideoPlayer } from "@/components/HlsVideoPlayer";
@@ -147,6 +148,15 @@ function classifyStream(url: string): "hls" | "direct" | "embed" {
 export default function OnlyfansWatch() {
   const { site: routeSite, id } = useParams<{ site: string; id: string }>();
   const site = isOnlyfansSite(routeSite) ? routeSite : undefined;
+  const [, setLocation] = useLocation();
+  const fallbackPath = site ? `/onlyfans/${site}` : "/onlyfans";
+  const feedKey = `onlyfans_${site ?? "all"}`;
+  const backHref = useMemo(() => getSavedFeedUrl(feedKey, fallbackPath), [feedKey, fallbackPath]);
+  const handleBack = useCallback((e?: React.MouseEvent) => {
+    if (e && (e.metaKey || e.ctrlKey || e.shiftKey)) return;
+    if (e) e.preventDefault();
+    handleSmartBack(fallbackPath, feedKey, setLocation);
+  }, [fallbackPath, feedKey, setLocation]);
 
   const [copied, setCopied] = useState(false);
   const [copiedStream, setCopiedStream] = useState(false);
@@ -499,11 +509,11 @@ export default function OnlyfansWatch() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6">
           {/* Breadcrumb / Back button */}
           <div className="flex items-center justify-between mb-4">
-            <Link href={site ? `/onlyfans/${site}` : "/onlyfans"}>
+            <a href={backHref} onClick={handleBack}>
               <span className="inline-flex items-center gap-2 text-xs font-medium text-muted-foreground hover:text-cyan-400 transition-colors cursor-pointer">
                 <ArrowLeft size={14} /> Back to OnlyFans Catalog
               </span>
-            </Link>
+            </a>
 
             <div className="flex items-center gap-2">
               <button

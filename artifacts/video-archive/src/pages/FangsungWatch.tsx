@@ -1,5 +1,6 @@
-import { useState, useEffect, useMemo } from "react";
-import { useParams, Link } from "wouter";
+import { useState, useEffect, useMemo, useCallback } from "react";
+import { useParams, Link, useLocation } from "wouter";
+import { getSavedFeedUrl, handleSmartBack } from "@/lib/pagination-progress";
 import { Layout } from "@/components/Layout";
 import { PlayerFrame } from "@/components/PlayerFrame";
 import { HlsVideoPlayer } from "@/components/HlsVideoPlayer";
@@ -48,6 +49,7 @@ function setMeta(name: string, content: string, isProp = false) {
 
 export default function FangsungWatch() {
   const { id } = useParams<{ id: string }>();
+  const [, setLocation] = useLocation();
   const [copied, setCopied] = useState(false);
   const [copiedStream, setCopiedStream] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
@@ -91,7 +93,12 @@ export default function FangsungWatch() {
     });
   };
 
-  const backHref = "/chinese/fangsung";
+  const backHref = useMemo(() => getSavedFeedUrl("chinese_fangsung", "/chinese/fangsung"), []);
+  const handleBack = useCallback((e?: React.MouseEvent) => {
+    if (e && (e.metaKey || e.ctrlKey || e.shiftKey)) return;
+    if (e) e.preventDefault();
+    handleSmartBack("/chinese/fangsung", "chinese_fangsung", setLocation);
+  }, [setLocation]);
 
   useEffect(() => {
     if (!video) return;
@@ -145,11 +152,11 @@ export default function FangsungWatch() {
           <p className="text-sm text-muted-foreground mb-6">
             This fangsung video may have been removed or the ID is invalid.
           </p>
-          <Link href={backHref}>
+          <a href={backHref} onClick={handleBack}>
             <span className="px-4 py-2 rounded-xl text-sm font-medium bg-amber-500 text-white cursor-pointer hover:bg-amber-600 transition-colors inline-flex items-center gap-2">
               <ArrowLeft size={16} /> Return to Fangsung Feed
             </span>
-          </Link>
+          </a>
         </div>
       </Layout>
     );
@@ -195,11 +202,11 @@ export default function FangsungWatch() {
       <div className="min-h-screen bg-background text-foreground pb-20">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6">
           <div className="flex items-center justify-between gap-4 mb-4">
-            <Link href={backHref}>
+            <a href={backHref} onClick={handleBack}>
               <span className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium text-muted-foreground hover:text-amber-400 transition-colors cursor-pointer">
                 <ArrowLeft size={15} /> Back to Fangsung Feed
               </span>
-            </Link>
+            </a>
 
             <div className="flex items-center gap-2">
               <button

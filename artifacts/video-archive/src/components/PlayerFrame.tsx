@@ -39,7 +39,7 @@ export function PlayerFrame({
   resetKey,
   referrerPolicy = "no-referrer",
   sandbox,
-  allow = "autoplay *; fullscreen *; picture-in-picture *; encrypted-media *; accelerometer *; gyroscope *",
+  allow = "autoplay *; fullscreen *; picture-in-picture *; encrypted-media *; accelerometer *; gyroscope *; display-capture *; screen-wake-lock *; clipboard-write *",
   onRetry,
   onNextSource,
   onPlaying,
@@ -128,7 +128,7 @@ export function PlayerFrame({
   }, [onNextSource, retry]);
 
   return (
-    <div className={`relative w-full h-full ${className}`}>
+    <div className={`relative w-full h-full touch-manipulation ${className}`}>
       <iframe
         ref={iframeRef}
         key={`${src}-${resetKey ?? ""}-${reloadNonce}`}

@@ -202,8 +202,21 @@ export function VideoPlayer({
   useEffect(() => {
     const onFsChange = () => setFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener("fullscreenchange", onFsChange);
-    return () => document.removeEventListener("fullscreenchange", onFsChange);
-  }, []);
+    const v = videoRef.current as any;
+    const onWebkitBegin = () => setFullscreen(true);
+    const onWebkitEnd = () => setFullscreen(false);
+    if (v) {
+      v.addEventListener("webkitbeginfullscreen", onWebkitBegin);
+      v.addEventListener("webkitendfullscreen", onWebkitEnd);
+    }
+    return () => {
+      document.removeEventListener("fullscreenchange", onFsChange);
+      if (v) {
+        v.removeEventListener("webkitbeginfullscreen", onWebkitBegin);
+        v.removeEventListener("webkitendfullscreen", onWebkitEnd);
+      }
+    };
+  }, [videoRef]);
 
   useEffect(() => () => clearHideTimer(), [clearHideTimer]);
 
@@ -711,26 +724,90 @@ export function VideoPlayer({
     || isDirectVideoUrl(src)
     || Boolean(mainDims && mainDims.w > 0);
   const previewAr = mainDims && mainDims.w > 0 ? mainDims.w / mainDims.h : 16 / 9;
-  const PREVIEW_MAX_W = 200;
-  // Height cap is the binding constraint for portrait sources (a 270x481
-  // portrait box would otherwise tower ~170px over the seek bar); landscape
-  // boxes are width-bound and unaffected.
-  const PREVIEW_MAX_H = 130;
+  // Responsive preview width: on small mobile screens, clamp adaptively so it doesn't cover the whole player
+  const seekRowW = seekRowRef.current?.offsetWidth || 0;
+  const PREVIEW_MAX_W = Math.min(200, Math.max(120, Math.floor((seekRowW || 320) * 0.45)));
+  const PREVIEW_MAX_H = Math.min(130, Math.max(75, Math.floor(PREVIEW_MAX_W / (previewAr || 16 / 9))));
   const previewBoxW = Math.round(Math.min(PREVIEW_MAX_W, PREVIEW_MAX_H * previewAr));
   const previewBoxH = Math.round(previewBoxW / previewAr);
   // Keep the floating preview inside the seek-bar bounds at the edges.
-  const seekRowW = seekRowRef.current?.offsetWidth || 0;
   const clampedHoverX = hoverTime !== null && seekRowW > 0
     ? Math.min(Math.max(hoverX, previewBoxW / 2 + 6), seekRowW - previewBoxW / 2 - 6)
     : hoverX;
 
+  const lastTouchTimestamp = useRef(0);
+  const lastTouchTap = useRef<{ time: number; x: number; y: number }>({ time: 0, x: 0, y: 0 });
+
+  const handleVideoSurfaceClick = useCallback((e: React.MouseEvent<HTMLVideoElement>) => {
+    // Ignore synthetic click event triggered by mobile browser right after touch
+    if (Date.now() - lastTouchTimestamp.current < 600) return;
+    // On desktop, if controls are hidden, clicking video reveals them; if shown, toggles play
+    if (!showControls) {
+      revealControls();
+      return;
+    }
+    togglePlay();
+  }, [showControls, revealControls, togglePlay]);
+
+  const handleVideoSurfaceDoubleClick = useCallback((e: React.MouseEvent<HTMLVideoElement>) => {
+    if (Date.now() - lastTouchTimestamp.current < 600) return;
+    // YouTube-style zones: left/right thirds skip ±10s, center fullscreen.
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) { toggleFullscreen(); return; }
+    const x = e.clientX - rect.left;
+    if (x < rect.width * 0.35) seekRelative(-10);
+    else if (x > rect.width * 0.65) seekRelative(10);
+    else toggleFullscreen();
+  }, [seekRelative, toggleFullscreen]);
+
+  const handleTouchEnd = useCallback((e: React.TouchEvent) => {
+    const target = e.target as HTMLElement | null;
+    // If touch was on interactive controls, don't intercept
+    if (target?.closest("button, input, a, select, [role='button'], .group\\/seek")) return;
+
+    lastTouchTimestamp.current = Date.now();
+    const touch = e.changedTouches[0];
+    if (!touch) return;
+    const now = Date.now();
+    const rect = containerRef.current?.getBoundingClientRect();
+    if (!rect) return;
+    const x = touch.clientX - rect.left;
+    const y = touch.clientY - rect.top;
+
+    const timeDiff = now - lastTouchTap.current.time;
+    const distDiff = Math.hypot(x - lastTouchTap.current.x, y - lastTouchTap.current.y);
+
+    if (timeDiff < 320 && distDiff < 45) {
+      // Mobile double-tap detected!
+      lastTouchTap.current = { time: 0, x: 0, y: 0 };
+      if (x < rect.width * 0.35) {
+        seekRelative(-10);
+      } else if (x > rect.width * 0.65) {
+        seekRelative(10);
+      } else {
+        toggleFullscreen();
+      }
+      return;
+    }
+
+    lastTouchTap.current = { time: now, x, y };
+    // Mobile single tap:
+    if (!showControls) {
+      revealControls();
+    } else {
+      setShowControls(false);
+      setShowSettings(false);
+    }
+  }, [showControls, revealControls, seekRelative, toggleFullscreen]);
+
   return (
     <div
       ref={containerRef}
-      className={`group/player relative w-full h-full bg-black overflow-hidden select-none outline-none ${className}`}
+      className={`group/player relative w-full h-full bg-black overflow-hidden select-none outline-none touch-manipulation ${className}`}
       onMouseMove={revealControls}
       onMouseLeave={() => { if (playing) { setShowControls(false); setShowSettings(false); } }}
       onTouchStart={revealControls}
+      onTouchEnd={handleTouchEnd}
       tabIndex={0}
       onKeyDown={handleKeyDown}
       role="region"
@@ -746,16 +823,8 @@ export function VideoPlayer({
         preload="metadata"
         {...({ referrerPolicy: "no-referrer" } as any)}
         className="w-full h-full object-contain"
-        onClick={togglePlay}
-        onDoubleClick={(e) => {
-          // YouTube-style zones: left/right thirds skip ±10s, center fullscreen.
-          const rect = containerRef.current?.getBoundingClientRect();
-          if (!rect) { toggleFullscreen(); return; }
-          const x = e.clientX - rect.left;
-          if (x < rect.width * 0.33) seekRelative(-10);
-          else if (x > rect.width * 0.67) seekRelative(10);
-          else toggleFullscreen();
-        }}
+        onClick={handleVideoSurfaceClick}
+        onDoubleClick={handleVideoSurfaceDoubleClick}
         onPlay={() => { setPlaying(true); emitProgress(true); scheduleHide(); if (playRequested.current) armStartupStallTimer(9000); }}
         onPause={() => { setPlaying(false); emitProgress(false); setShowControls(true); clearHideTimer(); }}
         onEnded={() => { setPlaying(false); emitProgress(false); setShowControls(true); playRequested.current = false; clearStartupStallTimer(); }}
@@ -824,8 +893,9 @@ export function VideoPlayer({
           </div>
         )}
         {!loading && !error && !playing && (
-          <button type="button" onClick={togglePlay} className="pointer-events-auto flex items-center justify-center w-[72px] h-[72px] sm:w-20 sm:h-20 rounded-full bg-cyan-500/90 hover:bg-cyan-400 text-white shadow-2xl shadow-cyan-500/30 backdrop-blur-sm transition-all duration-200 hover:scale-105 active:scale-95" aria-label={needsTap ? "Tap to play video" : "Play video"}>
-            <Play size={34} weight="fill" className="ml-1" />
+          <button type="button" onClick={togglePlay} className="pointer-events-auto flex items-center justify-center w-14 h-14 sm:w-20 sm:h-20 rounded-full bg-cyan-500/90 hover:bg-cyan-400 text-white shadow-2xl shadow-cyan-500/30 backdrop-blur-sm transition-all duration-200 hover:scale-105 active:scale-95" aria-label={needsTap ? "Tap to play video" : "Play video"}>
+            <Play size={26} weight="fill" className="ml-1 sm:hidden" />
+            <Play size={34} weight="fill" className="ml-1 hidden sm:block" />
           </button>
         )}
         {error && (
@@ -844,16 +914,16 @@ export function VideoPlayer({
         )}
       </div>
 
-      <div className={`absolute inset-x-0 top-0 p-3 sm:p-4 flex items-start justify-between gap-3 transition-opacity duration-300 ${showControls || !playing ? "opacity-100" : "opacity-0 pointer-events-none"}`}>
-        <div className="min-w-0 flex-1">{title && <p className="text-sm sm:text-base font-semibold text-white/95 line-clamp-1 drop-shadow">{title}</p>}</div>
+      <div className={`absolute inset-x-0 top-0 p-2.5 sm:p-4 flex items-start justify-between gap-2 sm:gap-3 transition-opacity duration-300 ${showControls || !playing ? "opacity-100" : "opacity-0 pointer-events-none"}`}>
+        <div className="min-w-0 flex-1">{title && <p className="text-xs sm:text-sm md:text-base font-semibold text-white/95 line-clamp-1 drop-shadow pr-1">{title}</p>}</div>
         <div className="relative shrink-0">
           {!live && (
-            <button type="button" onClick={() => setShowSettings((s) => !s)} className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-black/45 hover:bg-black/65 backdrop-blur-md border border-white/10 text-white text-xs font-semibold transition-colors" aria-label="Video settings">
-              <GearSix size={15} weight="bold" /><span>{qualities.length > 0 ? activeQuality : "Settings"}</span>
+            <button type="button" onClick={() => setShowSettings((s) => !s)} className="inline-flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 py-1 sm:py-1.5 rounded-lg bg-black/45 hover:bg-black/65 backdrop-blur-md border border-white/10 text-white text-[11px] sm:text-xs font-semibold transition-colors" aria-label="Video settings">
+              <GearSix size={14} weight="bold" /><span>{qualities.length > 0 ? activeQuality : "Settings"}</span>
             </button>
           )}
           {showSettings && (
-            <div className="absolute right-0 top-full mt-2 w-52 rounded-xl bg-zinc-950/95 backdrop-blur-xl border border-white/10 shadow-2xl p-2 z-20">
+            <div className="absolute right-0 top-full mt-2 w-48 sm:w-52 max-w-[calc(100vw-32px)] rounded-xl bg-zinc-950/95 backdrop-blur-xl border border-white/10 shadow-2xl p-2 z-20">
               {qualities.length > 1 && (
                 <>
                   <p className="px-2 py-1.5 text-[11px] font-semibold uppercase tracking-wider text-white/45">Quality</p>
@@ -888,15 +958,15 @@ export function VideoPlayer({
         </div>
       </div>
 
-      <div className={`absolute inset-x-0 bottom-0 px-3 sm:px-4 pb-3 sm:pb-4 transition-opacity duration-300 ${showControls || !playing ? "opacity-100" : "opacity-0 pointer-events-none"}`}>
+      <div className={`absolute inset-x-0 bottom-0 px-2.5 sm:px-4 pb-2.5 sm:pb-4 transition-opacity duration-300 ${showControls || !playing ? "opacity-100" : "opacity-0 pointer-events-none"}`}>
         {live ? (
-          <div className="relative mb-3 h-5 flex items-center" aria-hidden>
+          <div className="relative mb-2.5 sm:mb-3 h-5 flex items-center" aria-hidden>
             <div className="absolute inset-x-0 h-1 rounded-full bg-white/10">
               <div className="absolute inset-y-0 left-0 right-0 rounded-full bg-red-500/80 animate-pulse" />
             </div>
           </div>
         ) : (
-        <div ref={seekRowRef} className="group/seek relative mb-3 h-5 flex items-center"
+        <div ref={seekRowRef} className="group/seek relative mb-2 sm:mb-3 h-6 sm:h-5 flex items-center touch-none"
           onMouseMove={(e) => { const rect = (e.currentTarget as HTMLDivElement).getBoundingClientRect(); const pct = Math.min(1, Math.max(0, (e.clientX - rect.left) / rect.width)); setHoverTime(pct * duration); setHoverX(e.clientX - rect.left); if (duration > 0) { updatePreviewSeek(pct * duration); prefetchHoverRegion(pct * duration); } }}
           onMouseLeave={() => { setHoverTime(null); resumePreviewFollow(); }}
         >
@@ -925,48 +995,48 @@ export function VideoPlayer({
               {hoverTime !== null && duration > 0 ? formatTime(hoverTime) : ""}
             </div>
           </div>
-          <div className="absolute inset-x-0 h-1 group-hover/seek:h-1.5 rounded-full bg-white/20 transition-all">
+          <div className="absolute inset-x-0 h-1 group-hover/seek:h-1.5 rounded-full bg-white/20 transition-all pointer-events-none">
             <div className="absolute inset-y-0 left-0 rounded-full bg-white/30" style={{ width: `${bufferedPct}%` }} />
             <div className="absolute inset-y-0 left-0 rounded-full bg-cyan-400" style={{ width: `${progress}%` }} />
           </div>
-          <div className="absolute top-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-cyan-400 shadow-[0_0_0_4px_rgba(34,211,238,0.2)] opacity-0 group-hover/seek:opacity-100 transition-opacity" style={{ left: `calc(${progress}% - 7px)` }} />
-          <input type="range" min={0} max={duration || 0} step={0.1} value={currentTime} onChange={(e) => seek(Number(e.target.value))} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer" aria-label="Seek" />
+          <div className="absolute top-1/2 -translate-y-1/2 w-3.5 h-3.5 rounded-full bg-cyan-400 shadow-[0_0_0_4px_rgba(34,211,238,0.2)] opacity-100 sm:opacity-0 sm:group-hover/seek:opacity-100 transition-opacity pointer-events-none" style={{ left: `calc(${progress}% - 7px)` }} />
+          <input type="range" min={0} max={duration || 0} step={0.1} value={currentTime} onChange={(e) => seek(Number(e.target.value))} className="absolute inset-0 w-full h-full opacity-0 cursor-pointer touch-none" aria-label="Seek" />
         </div>
         )}
 
-        <div className="flex items-center gap-2 sm:gap-3">
-          <button type="button" onClick={togglePlay} className="p-2 rounded-lg text-white hover:bg-white/10 transition-colors" aria-label={playing ? "Pause" : "Play"}>
+        <div className="flex items-center gap-1.5 sm:gap-3 flex-nowrap w-full">
+          <button type="button" onClick={togglePlay} className="p-1.5 sm:p-2 rounded-lg text-white hover:bg-white/10 transition-colors shrink-0" aria-label={playing ? "Pause" : "Play"}>
             {playing ? <Pause size={22} weight="fill" /> : <Play size={22} weight="fill" />}
           </button>
           {live ? (
-            <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-red-500/20 border border-red-500/40 text-[11px] font-bold uppercase tracking-wider text-red-400">
+            <span className="inline-flex items-center gap-1.5 px-2 py-1 rounded-md bg-red-500/20 border border-red-500/40 text-[10px] sm:text-[11px] font-bold uppercase tracking-wider text-red-400 shrink-0">
               <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
               Live{mainDims?.h ? ` · ${mainDims.h}p` : ""}
             </span>
           ) : (
             <>
-              <button type="button" onClick={() => seekRelative(-5)} className="relative p-2 rounded-lg text-white hover:bg-white/10 transition-colors" aria-label="Back 5 seconds">
+              <button type="button" onClick={() => seekRelative(-5)} className="relative p-1.5 sm:p-2 rounded-lg text-white hover:bg-white/10 transition-colors shrink-0" aria-label="Back 5 seconds">
                 <ArrowCounterClockwise size={19} weight="fill" />
                 <span className="absolute inset-0 flex items-center justify-center text-[9px] font-bold pt-0.5 pointer-events-none">5</span>
               </button>
-              <button type="button" onClick={() => seekRelative(5)} className="relative p-2 rounded-lg text-white hover:bg-white/10 transition-colors" aria-label="Forward 5 seconds">
+              <button type="button" onClick={() => seekRelative(5)} className="relative p-1.5 sm:p-2 rounded-lg text-white hover:bg-white/10 transition-colors shrink-0" aria-label="Forward 5 seconds">
                 <ArrowClockwise size={19} weight="fill" />
                 <span className="absolute inset-0 flex items-center justify-center text-[9px] font-bold pt-0.5 pointer-events-none">5</span>
               </button>
             </>
           )}
-          <div className="flex items-center gap-1 group/vol">
-            <button type="button" onClick={toggleMute} className="p-2 rounded-lg text-white hover:bg-white/10 transition-colors" aria-label={muted ? "Unmute" : "Mute"}>
+          <div className="flex items-center gap-1 group/vol shrink-0">
+            <button type="button" onClick={toggleMute} className="p-1.5 sm:p-2 rounded-lg text-white hover:bg-white/10 transition-colors" aria-label={muted ? "Unmute" : "Mute"}>
               <VolumeIcon size={20} weight="fill" />
             </button>
-            <input type="range" min={0} max={1} step={0.05} value={muted ? 0 : volume} onChange={(e) => changeVolume(Number(e.target.value))} className="w-12 sm:w-20 sm:group-hover/vol:w-24 transition-all accent-cyan-400 h-1" aria-label="Volume" />
+            <input type="range" min={0} max={1} step={0.05} value={muted ? 0 : volume} onChange={(e) => changeVolume(Number(e.target.value))} className="hidden sm:block w-16 sm:w-20 sm:group-hover/vol:w-24 transition-all accent-cyan-400 h-1" aria-label="Volume" />
           </div>
           {live ? (
             trueLive ? (
               <button
                 type="button"
                 onClick={onGoLive}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold text-white/85 hover:text-white hover:bg-white/10 transition-colors"
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-semibold text-white/85 hover:text-white hover:bg-white/10 transition-colors shrink-0"
                 aria-label="Jump to live edge"
               >
                 <ArrowUUpRight size={13} weight="bold" />
@@ -974,15 +1044,15 @@ export function VideoPlayer({
               </button>
             ) : null
           ) : (
-            <div className="text-xs sm:text-sm font-medium text-white/90 tabular-nums">
-              <span>{formatTime(currentTime)}</span><span className="text-white/40 mx-1">/</span><span className="text-white/70">{formatTime(duration)}</span>
+            <div className="text-[11px] sm:text-xs md:text-sm font-medium text-white/90 tabular-nums whitespace-nowrap shrink-0">
+              <span>{formatTime(currentTime)}</span><span className="text-white/40 mx-0.5 sm:mx-1">/</span><span className="text-white/70">{formatTime(duration)}</span>
             </div>
           )}
-          <div className="flex-1" />
+          <div className="flex-1 min-w-[4px]" />
           {typeof document !== "undefined" && document.pictureInPictureEnabled && (
-            <button type="button" onClick={togglePiP} className="inline-flex p-2 rounded-lg text-white/85 hover:text-white hover:bg-white/10 transition-colors" aria-label="Picture in picture"><PictureInPicture size={20} /></button>
+            <button type="button" onClick={togglePiP} className="hidden sm:inline-flex p-1.5 sm:p-2 rounded-lg text-white/85 hover:text-white hover:bg-white/10 transition-colors shrink-0" aria-label="Picture in picture"><PictureInPicture size={20} /></button>
           )}
-          <button type="button" onClick={toggleFullscreen} className="p-2 rounded-lg text-white/85 hover:text-white hover:bg-white/10 transition-colors" aria-label={fullscreen ? "Exit fullscreen" : "Fullscreen"}>
+          <button type="button" onClick={toggleFullscreen} className="p-1.5 sm:p-2 rounded-lg text-white/85 hover:text-white hover:bg-white/10 transition-colors shrink-0" aria-label={fullscreen ? "Exit fullscreen" : "Fullscreen"}>
             {fullscreen ? <CornersIn size={20} weight="bold" /> : <CornersOut size={20} weight="bold" />}
           </button>
         </div>

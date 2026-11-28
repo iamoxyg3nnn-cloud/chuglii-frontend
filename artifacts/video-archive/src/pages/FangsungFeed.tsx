@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
-import { useLocation, Link } from "wouter";
+import { useLocation, Link, useSearch } from "wouter";
+import { getSavedPaginationProgress, savePaginationProgress } from "@/lib/pagination-progress";
 import { Layout } from "@/components/Layout";
 import {
   useFangsungVideos,
@@ -30,11 +31,14 @@ const ITEMS_PER_PAGE = 24;
 
 export default function FangsungFeed() {
   const [, setLocation] = useLocation();
-  const searchString = window.location.search;
+  const searchString = useSearch();
 
   const queryParams = new URLSearchParams(searchString);
   const initialCategory = queryParams.get("cat") || "all";
-  const initialPage = parseInt(queryParams.get("page") || "1", 10);
+  const savedFangsungPage = getSavedPaginationProgress("chinese_fangsung");
+  const initialPage = queryParams.has("page")
+    ? parseInt(queryParams.get("page") || "1", 10)
+    : (savedFangsungPage > 1 ? savedFangsungPage : 1);
   const initialSort = (queryParams.get("sort") as FangsungSortOption) || "newest";
   const initialSearch = queryParams.get("q") || "";
 
@@ -59,12 +63,28 @@ export default function FangsungFeed() {
   );
 
   useEffect(() => {
+    savePaginationProgress("chinese_fangsung", currentPage);
+  }, [currentPage]);
+
+  // Sync state if URL query params change externally (browser back/forward)
+  useEffect(() => {
+    const params = new URLSearchParams(searchString);
+    const p = parseInt(params.get("page") || "1", 10);
+    if (p > 0 && p !== currentPage) {
+      setCurrentPage(p);
+    }
+  }, [searchString]);
+
+  useEffect(() => {
     const timer = setTimeout(() => {
-      setDebouncedSearch(searchQuery);
-      setCurrentPage(1);
+      if (searchQuery !== debouncedSearch) {
+        setDebouncedSearch(searchQuery);
+        setCurrentPage(1);
+        savePaginationProgress("chinese_fangsung", 1);
+      }
     }, 350);
     return () => clearTimeout(timer);
-  }, [searchQuery]);
+  }, [searchQuery, debouncedSearch]);
 
   useEffect(() => {
     updateUrl(activeCategory, currentPage, activeSort, debouncedSearch);

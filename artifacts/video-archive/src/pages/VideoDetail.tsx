@@ -33,6 +33,7 @@ import { QueueBar } from "@/components/QueueBar";
 import { advanceQueue, nextQueueItem, toQueueItem } from "@/lib/play-queue";
 import { proxyUrl } from "@/lib/proxy-url";
 import { safeExternalUrl } from "@/lib/safe-url";
+import { getSavedFeedUrl, handleSmartBack } from "@/lib/pagination-progress";
 import { deriveServers, detectHostLabel, iframeReferrerPolicy } from "@/lib/video-hosts";
 import { AdBanner } from "@/components/ads/AdBanner";
 import { AdLeaderboard } from "@/components/ads/AdLeaderboard";
@@ -63,6 +64,12 @@ import { cn } from "@/lib/utils";
 export default function VideoDetail() {
   const { id } = useParams<{ id: string }>();
   const [, setLocation] = useLocation();
+  const backBrowseHref = useMemo(() => getSavedFeedUrl("browse", "/browse"), []);
+  const onBackBrowse = useCallback((e?: React.MouseEvent) => {
+    if (e && (e.metaKey || e.ctrlKey || e.shiftKey)) return;
+    if (e) e.preventDefault();
+    handleSmartBack("/browse", "browse", setLocation);
+  }, [setLocation]);
   const sessionId = getSessionId();
   const playerRef = useRef<HTMLDivElement>(null);
   const recSectionRef = useRef<HTMLDivElement>(null);
@@ -746,9 +753,13 @@ export default function VideoDetail() {
               </button>
             </div>
           )}
-          <Link href="/browse" className="inline-flex items-center gap-1.5 text-sm text-primary hover:underline">
+          <a
+            href={backBrowseHref}
+            onClick={onBackBrowse}
+            className="inline-flex items-center gap-1.5 text-sm text-primary hover:underline cursor-pointer"
+          >
             <ArrowLeft size={14} weight="bold" /> Back to Browse
-          </Link>
+          </a>
         </div>
       </Layout>
     );
@@ -758,13 +769,14 @@ export default function VideoDetail() {
     <Layout>
       <div className="container mx-auto px-4 sm:px-6 py-8 max-w-7xl">
         <div className="flex items-center justify-between mb-6">
-          <Link
-            href="/browse"
-            className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground hover:text-foreground transition-colors group"
+          <a
+            href={backBrowseHref}
+            onClick={onBackBrowse}
+            className="inline-flex items-center gap-1.5 text-[11px] text-muted-foreground hover:text-foreground transition-colors group cursor-pointer"
           >
             <ArrowLeft size={13} weight="bold" className="group-hover:-translate-x-0.5 transition-transform" />
             Browse
-          </Link>
+          </a>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-8">
@@ -907,11 +919,16 @@ export default function VideoDetail() {
                       <button
                         type="button"
                         onClick={() => {
-                          if (!playerRef.current) return;
+                          const el = playerRef.current as any;
+                          const iframe = el?.querySelector("iframe") as any;
                           if (document.fullscreenElement) {
                             document.exitFullscreen().catch(() => {});
-                          } else {
-                            playerRef.current.requestFullscreen().catch(() => {});
+                          } else if (el?.requestFullscreen) {
+                            el.requestFullscreen().catch(() => {});
+                          } else if (el?.webkitRequestFullscreen) {
+                            el.webkitRequestFullscreen();
+                          } else if (iframe?.webkitEnterFullscreen) {
+                            iframe.webkitEnterFullscreen();
                           }
                         }}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium bg-secondary/60 hover:bg-secondary text-muted-foreground hover:text-foreground border border-border/40 transition-colors cursor-pointer"

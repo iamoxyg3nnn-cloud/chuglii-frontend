@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
-import { useLocation } from "wouter";
+import { useLocation, useSearch } from "wouter";
 import { Layout } from "@/components/Layout";
+import { getSavedPaginationProgress, savePaginationProgress } from "@/lib/pagination-progress";
 import {
   useStudiosVideos,
   MADOUER_SECTIONS,
@@ -50,15 +51,19 @@ const SITE_META: Record<string, { label: string; blurb: string }> = {
 export default function StudiosFeed({ site: siteProp }: { site?: string }) {
   const [, setLocation] = useLocation();
   const site = ["dasj91", "madouhd"].includes(siteProp || "") ? siteProp! : "madouer";
-  const searchString = window.location.search;
+  const activeSite = site;
+  const feedKey = `studios_${activeSite}`;
+  const searchString = useSearch();
 
   const queryParams = new URLSearchParams(searchString);
   const initialCategory = queryParams.get("cat") || "all";
-  const initialPage = parseInt(queryParams.get("page") || "1", 10);
+  const savedStudiosPage = getSavedPaginationProgress(feedKey);
+  const initialPage = queryParams.has("page")
+    ? parseInt(queryParams.get("page") || "1", 10)
+    : (savedStudiosPage > 1 ? savedStudiosPage : 1);
   const initialSort = (queryParams.get("sort") as StudiosSortOption) || "newest";
   const initialSearch = queryParams.get("q") || "";
 
-  const activeSite = site;
   const [activeCategory, setActiveCategory] = useState<string>(initialCategory);
   const [currentPage, setCurrentPage] = useState<number>(initialPage);
   const [activeSort, setActiveSort] = useState<StudiosSortOption>(initialSort);
@@ -77,16 +82,32 @@ export default function StudiosFeed({ site: siteProp }: { site?: string }) {
       const queryString = params.toString();
       setLocation(`/chinese/${activeSite}${queryString ? `?${queryString}` : ""}`, { replace: true });
     },
-    [setLocation]
+    [setLocation, activeSite]
   );
 
   useEffect(() => {
+    savePaginationProgress(feedKey, currentPage);
+  }, [feedKey, currentPage]);
+
+  // Sync state if URL query params change externally (browser back/forward)
+  useEffect(() => {
+    const params = new URLSearchParams(searchString);
+    const p = parseInt(params.get("page") || "1", 10);
+    if (p > 0 && p !== currentPage) {
+      setCurrentPage(p);
+    }
+  }, [searchString]);
+
+  useEffect(() => {
     const timer = setTimeout(() => {
-      setDebouncedSearch(searchQuery);
-      setCurrentPage(1);
+      if (searchQuery !== debouncedSearch) {
+        setDebouncedSearch(searchQuery);
+        setCurrentPage(1);
+        savePaginationProgress(feedKey, 1);
+      }
     }, 350);
     return () => clearTimeout(timer);
-  }, [searchQuery]);
+  }, [searchQuery, debouncedSearch, feedKey]);
 
   useEffect(() => {
     updateUrl(activeSite, activeCategory, currentPage, activeSort, debouncedSearch);
@@ -144,6 +165,7 @@ export default function StudiosFeed({ site: siteProp }: { site?: string }) {
                 onClick={() => {
                   setActiveCategory("all");
                   setCurrentPage(1);
+                  savePaginationProgress(feedKey, 1);
                 }}
                 className={`px-3 py-1.5 rounded-lg text-xs font-medium whitespace-nowrap transition-all cursor-pointer ${
                   activeCategory === "all"
@@ -165,6 +187,7 @@ export default function StudiosFeed({ site: siteProp }: { site?: string }) {
                     onClick={() => {
                       setActiveCategory(r.id);
                       setCurrentPage(1);
+                      savePaginationProgress(feedKey, 1);
                     }}
                     aria-current={active ? "true" : undefined}
                     title={r.en}
@@ -221,6 +244,7 @@ export default function StudiosFeed({ site: siteProp }: { site?: string }) {
                           setActiveSort(opt.id);
                           setSortOpen(false);
                           setCurrentPage(1);
+                          savePaginationProgress(feedKey, 1);
                         }}
                         className={`w-full text-left px-3.5 py-2 text-xs font-medium flex items-center justify-between hover:bg-muted transition-colors ${
                           activeSort === opt.id ? "text-amber-400 font-bold bg-amber-500/10" : "text-foreground"

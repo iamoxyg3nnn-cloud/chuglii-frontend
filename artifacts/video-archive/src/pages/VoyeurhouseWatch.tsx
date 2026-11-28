@@ -1,5 +1,6 @@
 import { useRef, useState, useEffect, useCallback, useMemo } from "react";
-import { useParams, Link } from "wouter";
+import { useParams, Link, useLocation } from "wouter";
+import { getSavedFeedUrl, handleSmartBack } from "@/lib/pagination-progress";
 import { Layout } from "@/components/Layout";
 import { VideoPlayer } from "@/components/VideoPlayer";
 import { HlsVideoPlayer } from "@/components/HlsVideoPlayer";
@@ -62,7 +63,15 @@ export default function VoyeurhouseWatch() {
     [video, relatedPool],
   );
 
-  const backHref = `/voyeurhouse/${site}`;
+  const [, setLocation] = useLocation();
+  const feedKey = `voyeurhouse_${site}`;
+  const fallbackPath = `/voyeurhouse/${site}`;
+  const backHref = useMemo(() => getSavedFeedUrl(feedKey, fallbackPath), [feedKey, fallbackPath]);
+  const handleBack = useCallback((e?: React.MouseEvent) => {
+    if (e && (e.metaKey || e.ctrlKey || e.shiftKey)) return;
+    if (e) e.preventDefault();
+    handleSmartBack(fallbackPath, feedKey, setLocation);
+  }, [fallbackPath, feedKey, setLocation]);
   const siteLabel = VOYEURHOUSE_SITE_LABELS[site];
 
   useEffect(() => {
@@ -302,11 +311,11 @@ export default function VoyeurhouseWatch() {
       <div className="min-h-screen bg-background text-foreground pb-20">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6">
           <div className="flex items-center justify-between gap-4 mb-4">
-            <Link href={backHref}>
+            <a href={backHref} onClick={handleBack}>
               <span className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium text-muted-foreground hover:text-amber-400 transition-colors cursor-pointer">
                 <ArrowLeft size={15} /> Back to {siteLabel} Feed
               </span>
-            </Link>
+            </a>
 
             <div className="flex items-center gap-2">
               <button

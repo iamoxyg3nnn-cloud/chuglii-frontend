@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { Link, useSearch, useLocation } from "wouter";
 import { Layout } from "@/components/Layout";
+import { getSavedPaginationProgress, savePaginationProgress } from "@/lib/pagination-progress";
 import { useJapaneseVideos, type JapaneseVideo, type JapaneseSortOption } from "@/hooks/useJapaneseVideos";
 import { JapaneseCard } from "@/components/JapaneseCard";
 import { AppPagination } from "@/components/ui/app-pagination";
@@ -47,7 +48,10 @@ export default function JapaneseFeed() {
   const queryParams = new URLSearchParams(searchString);
   const initialCategory = queryParams.get("category") || "All";
   const initialTag = queryParams.get("tag") || "All";
-  const initialPage = parseInt(queryParams.get("page") || "1", 10);
+  const savedJapanesePage = getSavedPaginationProgress("japanese");
+  const initialPage = queryParams.has("page")
+    ? parseInt(queryParams.get("page") || "1", 10)
+    : (savedJapanesePage > 1 ? savedJapanesePage : 1);
   const initialSort = (queryParams.get("sort") as JapaneseSortOption) || "newest";
   const initialSearch = queryParams.get("q") || "";
 
@@ -101,10 +105,15 @@ export default function JapaneseFeed() {
   );
 
   useEffect(() => {
+    savePaginationProgress("japanese", currentPage);
+  }, [currentPage]);
+
+  useEffect(() => {
     const timer = setTimeout(() => {
-      setDebouncedSearch(searchQuery);
       if (searchQuery !== debouncedSearch) {
+        setDebouncedSearch(searchQuery);
         setCurrentPage(1);
+        savePaginationProgress("japanese", 1);
         updateUrl({ q: searchQuery, page: 1 });
       }
     }, 400);
@@ -114,6 +123,7 @@ export default function JapaneseFeed() {
   const handleTabChange = (tabId: string) => {
     setActiveTab(tabId);
     setCurrentPage(1);
+    savePaginationProgress("japanese", 1);
     updateUrl({ tab: tabId, page: 1 });
   };
 
@@ -121,6 +131,7 @@ export default function JapaneseFeed() {
     setActiveSort(sortId);
     setSortOpen(false);
     setCurrentPage(1);
+    savePaginationProgress("japanese", 1);
     updateUrl({ sort: sortId, page: 1 });
   };
 

@@ -1,5 +1,6 @@
-import { useRef, useState, useEffect, useMemo } from "react";
+import { useRef, useState, useEffect, useMemo, useCallback } from "react";
 import { useParams, Link, useLocation } from "wouter";
+import { getSavedFeedUrl, handleSmartBack } from "@/lib/pagination-progress";
 import { Layout } from "@/components/Layout";
 import { PlayerFrame } from "@/components/PlayerFrame";
 import { copyText } from "@/lib/clipboard";
@@ -36,6 +37,13 @@ export default function JapaneseWatch() {
   const [isSaved, setIsSaved] = useState(false);
   const [selectedServerUrl, setSelectedServerUrl] = useState<string | null>(null);
   const [playerKey, setPlayerKey] = useState(0);
+
+  const backHref = useMemo(() => getSavedFeedUrl("japanese", "/japanese"), []);
+  const handleBack = useCallback((e?: React.MouseEvent) => {
+    if (e && (e.metaKey || e.ctrlKey || e.shiftKey)) return;
+    if (e) e.preventDefault();
+    handleSmartBack("/japanese", "japanese", setLocation);
+  }, [setLocation]);
 
   // Reset selected server mirror whenever navigating to a different video
   useEffect(() => {
@@ -240,11 +248,11 @@ export default function JapaneseWatch() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6">
           {/* Breadcrumb Header */}
           <div className="flex items-center justify-between gap-4 mb-4">
-            <Link href="/japanese">
+            <a href={backHref} onClick={handleBack}>
               <span className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium text-muted-foreground hover:text-rose-400 transition-colors cursor-pointer">
                 <ArrowLeft size={15} /> Back to Japanese Vault
               </span>
-            </Link>
+            </a>
 
             <div className="flex items-center gap-2">
               {/* Save / Favorite Button */}

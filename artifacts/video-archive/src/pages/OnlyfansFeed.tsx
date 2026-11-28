@@ -1,6 +1,7 @@
 import { useState, useEffect, useCallback } from "react";
 import { Link, useParams, useSearch, useLocation } from "wouter";
 import { Layout } from "@/components/Layout";
+import { getSavedPaginationProgress, savePaginationProgress } from "@/lib/pagination-progress";
 import {
   useOnlyfansVideos,
   ONLYFANS_SITES,
@@ -48,13 +49,17 @@ const ITEMS_PER_PAGE = 24;
 export default function OnlyfansFeed() {
   const { site: routeSite } = useParams<{ site: string }>();
   const site = isOnlyfansSite(routeSite) ? routeSite : undefined;
+  const feedKey = `onlyfans_${site ?? "all"}`;
   const [, setLocation] = useLocation();
   const searchString = useSearch();
 
   const queryParams = new URLSearchParams(searchString);
   const initialCategory = queryParams.get("category") || "All";
   const initialTag = queryParams.get("tag") || "All";
-  const initialPage = parseInt(queryParams.get("page") || "1", 10);
+  const savedOnlyfansPage = getSavedPaginationProgress(feedKey);
+  const initialPage = queryParams.has("page")
+    ? parseInt(queryParams.get("page") || "1", 10)
+    : (savedOnlyfansPage > 1 ? savedOnlyfansPage : 1);
   const initialSort = (queryParams.get("sort") as OnlyfansSortOption) || "newest";
   const initialSearch = queryParams.get("q") || "";
 
@@ -105,14 +110,30 @@ export default function OnlyfansFeed() {
     [setLocation, site]
   );
 
+  useEffect(() => {
+    savePaginationProgress(feedKey, currentPage);
+  }, [feedKey, currentPage]);
+
+  // Sync state if URL query params change externally (browser back/forward)
+  useEffect(() => {
+    const params = new URLSearchParams(searchString);
+    const p = parseInt(params.get("page") || "1", 10);
+    if (p > 0 && p !== currentPage) {
+      setCurrentPage(p);
+    }
+  }, [searchString]);
+
   // Debounce search input
   useEffect(() => {
     const timer = setTimeout(() => {
-      setDebouncedSearch(searchQuery);
-      setCurrentPage(1);
+      if (searchQuery !== debouncedSearch) {
+        setDebouncedSearch(searchQuery);
+        setCurrentPage(1);
+        savePaginationProgress(feedKey, 1);
+      }
     }, 350);
     return () => clearTimeout(timer);
-  }, [searchQuery]);
+  }, [searchQuery, debouncedSearch, feedKey]);
 
   useEffect(() => {
     updateUrl(activeTab, currentPage, activeSort, debouncedSearch);
@@ -141,6 +162,7 @@ export default function OnlyfansFeed() {
   const handleTabChange = (tabId: string) => {
     setActiveTab(tabId);
     setCurrentPage(1);
+    savePaginationProgress(feedKey, 1);
   };
 
   const handlePageChange = (newPage: number) => {

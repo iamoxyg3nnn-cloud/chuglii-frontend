@@ -138,17 +138,19 @@ export function LiveWatch() {
               </button>
             </div>
           ) : hlsCandidates.length > 0 ? (
-            <HlsVideoPlayer
-              key={`live-${stream.id}-${retryNonce}`}
-              candidates={hlsCandidates}
-              startAt={remuxUrl ? swapTimeRef.current : undefined}
-              poster={stream.poster_url
-                ? `/api/live/thumb?url=${encodeURIComponent(stream.poster_url)}&w=1280`
-                : undefined}
-              autoPlay
-              live={stream.live}
-              onExhausted={() => void handleExhausted()}
-            />
+            <div className="relative aspect-video w-full max-h-[72vh] mx-auto bg-black rounded-2xl overflow-hidden shadow-2xl border border-border/40">
+              <HlsVideoPlayer
+                key={`live-${stream.id}-${retryNonce}`}
+                candidates={hlsCandidates}
+                startAt={remuxUrl ? swapTimeRef.current : undefined}
+                poster={stream.poster_url
+                  ? `/api/live/thumb?url=${encodeURIComponent(stream.poster_url)}&w=1280`
+                  : undefined}
+                autoPlay
+                live={stream.live}
+                onExhausted={() => void handleExhausted()}
+              />
+            </div>
           ) : null}
 
           <h1 className="text-lg sm:text-xl font-bold tracking-tight mt-4 leading-snug">

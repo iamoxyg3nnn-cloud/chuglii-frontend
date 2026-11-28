@@ -1,5 +1,6 @@
 import { useState, useEffect, useCallback } from "react";
-import { useLocation, useParams, Link } from "wouter";
+import { useLocation, useParams, Link, useSearch } from "wouter";
+import { getSavedPaginationProgress, savePaginationProgress } from "@/lib/pagination-progress";
 import { Layout } from "@/components/Layout";
 import {
   useChineseVideos,
@@ -94,13 +95,16 @@ export default function ChineseFeed() {
 
 function Chinese95daFeed() {
   const [, setLocation] = useLocation();
-  const searchString = window.location.search;
+  const searchString = useSearch();
 
   const queryParams = new URLSearchParams(searchString);
   const initialGroup = queryParams.get("group") || "all";
   const initialType = queryParams.get("type") || "all";
   const initialCategory = queryParams.get("cat") || "all";
-  const initialPage = parseInt(queryParams.get("page") || "1", 10);
+  const savedChinesePage = getSavedPaginationProgress("chinese_95da");
+  const initialPage = queryParams.has("page")
+    ? parseInt(queryParams.get("page") || "1", 10)
+    : (savedChinesePage > 1 ? savedChinesePage : 1);
   const initialSort = (queryParams.get("sort") as ChineseSortOption) || "newest";
   const initialSearch = queryParams.get("q") || "";
 
@@ -129,12 +133,28 @@ function Chinese95daFeed() {
   );
 
   useEffect(() => {
+    savePaginationProgress("chinese_95da", currentPage);
+  }, [currentPage]);
+
+  // Sync state if URL query params change externally (browser back/forward)
+  useEffect(() => {
+    const params = new URLSearchParams(searchString);
+    const p = parseInt(params.get("page") || "1", 10);
+    if (p > 0 && p !== currentPage) {
+      setCurrentPage(p);
+    }
+  }, [searchString]);
+
+  useEffect(() => {
     const timer = setTimeout(() => {
-      setDebouncedSearch(searchQuery);
-      setCurrentPage(1);
+      if (searchQuery !== debouncedSearch) {
+        setDebouncedSearch(searchQuery);
+        setCurrentPage(1);
+        savePaginationProgress("chinese_95da", 1);
+      }
     }, 350);
     return () => clearTimeout(timer);
-  }, [searchQuery]);
+  }, [searchQuery, debouncedSearch]);
 
   useEffect(() => {
     updateUrl(activeGroup, activeType, activeCategory, currentPage, activeSort, debouncedSearch);

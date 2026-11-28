@@ -42,6 +42,7 @@ import {
   ArrowClockwise,
 } from "@phosphor-icons/react";
 import { AppPagination } from "@/components/ui/app-pagination";
+import { getSavedPaginationProgress, savePaginationProgress } from "@/lib/pagination-progress";
 import {
   getFilterPresets,
   saveFilterPreset,
@@ -212,8 +213,15 @@ export default function Browse() {
 
   const recordingsParams = useMemo(() => {
     const p = new URLSearchParams(searchString);
+    let pageNum: number;
+    if (p.has("page")) {
+      pageNum = parsePage(p.get("page"));
+    } else {
+      const saved = getSavedPaginationProgress("browse");
+      pageNum = saved > 1 ? saved : 1;
+    }
     return {
-      page: parsePage(p.get("page")),
+      page: pageNum,
       limit: ITEMS_PER_PAGE,
       search: p.get("search") || undefined,
       tags: parseTagList(p.get("tags") || "").join(",") || undefined,
@@ -275,6 +283,7 @@ export default function Browse() {
 
   const handlePageChange = (newPage: number) => {
     setPageLoading(true);
+    savePaginationProgress("browse", newPage);
     const params = new URLSearchParams(searchString);
     if (newPage > 1) params.set("page", String(newPage));
     else params.delete("page");
@@ -282,6 +291,19 @@ export default function Browse() {
     setLocation(`/browse${qs ? "?" + qs : ""}`);
     window.scrollTo({ top: 0, behavior: "auto" });
   };
+
+  useEffect(() => {
+    savePaginationProgress("browse", recordingsParams.page);
+  }, [recordingsParams.page]);
+
+  useEffect(() => {
+    const p = new URLSearchParams(searchString);
+    if (!p.has("page") && recordingsParams.page > 1) {
+      p.set("page", String(recordingsParams.page));
+      const qs = p.toString();
+      setLocation(`/browse${qs ? "?" + qs : ""}`, { replace: true });
+    }
+  }, [searchString, recordingsParams.page, setLocation]);
 
   const totalPages = Math.max(1, Math.ceil((data?.total ?? 0) / ITEMS_PER_PAGE));
   useEffect(() => {
@@ -330,6 +352,7 @@ export default function Browse() {
       setGender(next.gender);
       setResolution(next.resolution);
       setSort((next.sort as ListRecordingsSort) || "newest");
+      savePaginationProgress("browse", 1);
       const params = new URLSearchParams();
       if (next.search) params.set("search", next.search);
       if (next.tags.length) params.set("tags", next.tags.join(","));

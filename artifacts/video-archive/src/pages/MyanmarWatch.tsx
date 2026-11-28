@@ -1,5 +1,6 @@
-import { useRef, useState, useEffect, useCallback } from "react";
+import { useRef, useState, useEffect, useCallback, useMemo } from "react";
 import { useParams, Link, useLocation } from "wouter";
+import { getSavedFeedUrl, handleSmartBack } from "@/lib/pagination-progress";
 import { Layout } from "@/components/Layout";
 import { VideoPlayer } from "@/components/VideoPlayer";
 import { PlayerFrame } from "@/components/PlayerFrame";
@@ -68,8 +69,15 @@ export default function MyanmarWatch() {
   const { site: routeSite, id } = useParams<{ site?: string; id: string }>();
   const activeSite: MyanmarSite = isMyanmarSite(routeSite) ? routeSite : "buumal";
   const feedBasePath = activeSite === "buumal" ? "/myanmar" : `/myanmar/${activeSite}`;
-  const isSamusar = activeSite === "samusar";
+  const feedKey = `myanmar_${activeSite}`;
   const [, setLocation] = useLocation();
+  const backHref = useMemo(() => getSavedFeedUrl(feedKey, feedBasePath), [feedKey, feedBasePath]);
+  const handleBack = useCallback((e?: React.MouseEvent) => {
+    if (e && (e.metaKey || e.ctrlKey || e.shiftKey)) return;
+    if (e) e.preventDefault();
+    handleSmartBack(feedBasePath, feedKey, setLocation);
+  }, [feedBasePath, feedKey, setLocation]);
+  const isSamusar = activeSite === "samusar";
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const failedStreamsRef = useRef<Set<string>>(new Set());
 
@@ -313,11 +321,11 @@ export default function MyanmarWatch() {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6">
           {/* Breadcrumb Header */}
           <div className="flex items-center justify-between gap-4 mb-4">
-            <Link href={feedBasePath}>
+            <a href={backHref} onClick={handleBack}>
               <span className="inline-flex items-center gap-1.5 text-xs sm:text-sm font-medium text-muted-foreground hover:text-rose-400 transition-colors cursor-pointer">
                 <ArrowLeft size={15} /> Back to Myanmar Feed
               </span>
-            </Link>
+            </a>
 
             <div className="flex items-center gap-2">
               <button

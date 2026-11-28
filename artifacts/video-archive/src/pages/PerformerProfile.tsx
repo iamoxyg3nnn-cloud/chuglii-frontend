@@ -1,5 +1,6 @@
-import { Fragment, useState, useMemo, useEffect, useRef } from "react";
-import { useParams, Link, useLocation } from "wouter";
+import { Fragment, useState, useMemo, useEffect, useRef, useCallback } from "react";
+import { useParams, Link, useLocation, useSearch } from "wouter";
+import { getSavedPaginationProgress, savePaginationProgress, getSavedFeedUrl, handleSmartBack } from "@/lib/pagination-progress";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTrackedMutation } from "@/contexts/SyncStatusContext";
 import { useGetPerformer, getGetPerformerQueryKey } from "@workspace/api-client-react";
@@ -70,8 +71,16 @@ export default function PerformerProfile() {
     (f: PerformerFollow) => f.performer_username === username,
   );
 
+  const searchString = useSearch();
+  const queryParams = new URLSearchParams(searchString);
+  const feedKey = `performer_${username}`;
+  const savedPerformerPage = getSavedPaginationProgress(feedKey);
+  const initialPage = queryParams.has("page")
+    ? parseInt(queryParams.get("page") || "1", 10)
+    : (savedPerformerPage > 1 ? savedPerformerPage : 1);
+
   // Paginate recordings client-side from the full list
-  const [page, setPage] = useState(1);
+  const [page, setPage] = useState(initialPage);
   const PAGE_SIZE = 40;
   const allRecordings = profile?.recordings ?? [];
   const totalPages = Math.ceil(allRecordings.length / PAGE_SIZE);
@@ -83,14 +92,40 @@ export default function PerformerProfile() {
     [allRecordings, safePage],
   );
 
+  useEffect(() => {
+    savePaginationProgress(feedKey, safePage);
+  }, [feedKey, safePage]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(searchString);
+    const p = parseInt(params.get("page") || "1", 10);
+    if (p > 0 && p !== page) {
+      setPage(p);
+    }
+  }, [searchString]);
+
   const handlePageChange = (newPage: number) => {
     setPage(newPage);
+    savePaginationProgress(feedKey, newPage);
+    const params = new URLSearchParams(searchString);
+    if (newPage > 1) params.set("page", String(newPage));
+    else params.delete("page");
+    const qs = params.toString();
+    setLocation(`/performers/${username}${qs ? "?" + qs : ""}`, { replace: true });
     gridRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
+
+  const backPerformersHref = useMemo(() => getSavedFeedUrl("performers", "/performers"), []);
+  const handleBackPerformers = useCallback((e?: React.MouseEvent) => {
+    if (e && (e.metaKey || e.ctrlKey || e.shiftKey)) return;
+    if (e) e.preventDefault();
+    handleSmartBack("/performers", "performers", setLocation);
+  }, [setLocation]);
 
   // Reset pagination whenever we browse a different performer.
   useEffect(() => {
     setPage(1);
+    savePaginationProgress(feedKey, 1);
   }, [username]);
 
   // Warm the media of ALL loaded recordings (capped at MAX_WARM_ITEMS
@@ -226,10 +261,14 @@ export default function PerformerProfile() {
           </div>
           <h1 className="text-xl font-bold mb-2">Performer not found</h1>
           <p className="text-sm text-muted-foreground mb-6">No records for this performer.</p>
-          <Link href="/performers" className="inline-flex items-center gap-1.5 h-9 px-4 text-xs font-medium text-primary hover:text-primary/80 border border-primary/20 hover:border-primary/40 rounded-lg transition-colors">
+          <a
+            href={backPerformersHref}
+            onClick={handleBackPerformers}
+            className="inline-flex items-center gap-1.5 h-9 px-4 text-xs font-medium text-primary hover:text-primary/80 border border-primary/20 hover:border-primary/40 rounded-lg transition-colors cursor-pointer"
+          >
             <ArrowLeft size={13} weight="bold" />
             Back to directory
-          </Link>
+          </a>
         </div>
       </Layout>
     );
@@ -280,12 +319,13 @@ export default function PerformerProfile() {
             )}
 
             <div className="pb-1">
-              <Link
-                href="/performers"
-                className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground transition-colors mb-2"
+              <a
+                href={backPerformersHref}
+                onClick={handleBackPerformers}
+                className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground transition-colors mb-2 cursor-pointer"
               >
                 <ArrowLeft size={12} weight="bold" /> Performers
-              </Link>
+              </a>
               {isLoading ? (
                 <div className="space-y-2">
                   <Skeleton className="h-7 w-40" />

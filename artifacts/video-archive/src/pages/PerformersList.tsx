@@ -1,7 +1,9 @@
 import { useState, useRef, useEffect } from "react";
+import { useSearch, useLocation } from "wouter";
 import { useListPerformers } from "@/lib/api";
 import { Layout } from "@/components/Layout";
 import { PerformerCard } from "@/components/PerformerCard";
+import { getSavedPaginationProgress, savePaginationProgress } from "@/lib/pagination-progress";
 import {
   MagnifyingGlass,
   X,
@@ -18,12 +20,32 @@ type SortOption = "name" | "count";
 const ITEMS_PER_PAGE = 49;
 
 export default function PerformersList() {
+  const searchString = useSearch();
+  const [, setLocation] = useLocation();
+  const queryParams = new URLSearchParams(searchString);
+  const savedPerformersPage = getSavedPaginationProgress("performers");
+  const initialPage = queryParams.has("page")
+    ? parseInt(queryParams.get("page") || "1", 10)
+    : (savedPerformersPage > 1 ? savedPerformersPage : 1);
+
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [sort, setSort] = useState<SortOption>("count");
   const [gender, setGender] = useState("");
-  const [page, setPage] = useState(1);
+  const [page, setPage] = useState(initialPage);
   const scrollRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    savePaginationProgress("performers", page);
+  }, [page]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(searchString);
+    const p = parseInt(params.get("page") || "1", 10);
+    if (p > 0 && p !== page) {
+      setPage(p);
+    }
+  }, [searchString]);
 
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -48,6 +70,12 @@ export default function PerformersList() {
 
   const handlePageChange = (newPage: number) => {
     setPage(newPage);
+    savePaginationProgress("performers", newPage);
+    const params = new URLSearchParams(searchString);
+    if (newPage > 1) params.set("page", String(newPage));
+    else params.delete("page");
+    const qs = params.toString();
+    setLocation(`/performers${qs ? "?" + qs : ""}`);
     scrollRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
   };
 
