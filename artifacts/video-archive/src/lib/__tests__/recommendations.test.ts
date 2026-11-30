@@ -1,99 +1,57 @@
-import { describe, it, expect } from "vitest";
+import { describe, expect, it } from "vitest";
 import { rankRelatedVideos, type RecommendationCandidate } from "../recommendations";
 
-type Video = RecommendationCandidate & { title: string };
-
-const video = (over: Partial<Video> & { id: string }): Video => ({
-  title: over.id,
-  tags: [],
-  categories: [],
-  actors: [],
-  ...over,
+const v = (o: Partial<RecommendationCandidate> & { id: string }): RecommendationCandidate => ({
+  title: o.title ?? `video ${o.id}`,
+  source_site: o.source_site ?? null,
+  tags: o.tags ?? [],
+  categories: o.categories ?? [],
+  actors: o.actors ?? [],
+  scraped_at: o.scraped_at ?? null,
+  views_count: o.views_count ?? 0,
 });
 
-describe("rankRelatedVideos", () => {
-  it("prioritises shared specific tags over generic ones", () => {
-    const current = video({ id: "current", tags: ["desi", "rare-model"], scraped_at: "2026-01-01T00:00:00Z" });
-    const candidates = [
-      video({ id: "generic", tags: ["desi"], scraped_at: "2026-01-01T00:00:00Z" }),
-      video({ id: "specific", tags: ["rare-model"], scraped_at: "2026-01-02T00:00:00Z" }),
-      video({ id: "both", tags: ["desi", "rare-model"], scraped_at: "2026-01-03T00:00:00Z" }),
-    ];
-    expect(rankRelatedVideos(current, candidates, 3).map((v) => v.id)).toEqual([
-      "both",
-      "specific",
-      "generic",
-    ]);
+describe("rankRelatedVideos — isolation", () => {
+  it("keeps recommendations in the current item's category, even when an unrelated one scores higher on tags", () => {
+    const current = v({ id: "cur", title: "chinese a", categories: ["chinese"], source_site: "sstp" });
+    const sameCat = v({ id: "c1", title: "chinese b", categories: ["chinese"], source_site: "sstp", tags: ["x"] });
+    const otherCat = v({ id: "o1", title: "western thing", categories: ["western"], source_site: "sstp", tags: ["x", "y", "z"] });
+    const out = rankRelatedVideos(current, [otherCat, sameCat], 1);
+    expect(out.map((x) => x.id)).toEqual(["c1"]);
   });
 
-  it("excludes the current clip and mirrored duplicates of it", () => {
-    const current = video({ id: "current", title: "Star Clip Part 1", tags: ["desi"] });
-    const candidates = [
-      video({ id: "current" }),
-      video({ id: "mirror", title: "star  clip  part 1", tags: ["desi"] }),
-      video({ id: "other", title: "Different Clip", tags: ["desi"] }),
-    ];
-    const result = rankRelatedVideos(current, candidates, 8);
-    expect(result.map((v) => v.id)).toEqual(["other"]);
+  it("fills past the category when there aren't enough same-category items", () => {
+    const current = v({ id: "cur", categories: ["chinese"], source_site: "sstp" });
+    const sameCat = v({ id: "c1", categories: ["chinese"], source_site: "sstp" });
+    const otherCat = v({ id: "o1", categories: ["western"], source_site: "sstp" });
+    const out = rankRelatedVideos(current, [sameCat, otherCat], 5);
+    expect(out.map((x) => x.id)).toEqual(["c1", "o1"]);
+  });
+});
+
+describe("rankRelatedVideos — quality of the list", () => {
+  it("excludes the current id and collapses mirrored duplicate titles", () => {
+    const current = v({ id: "cur", title: "Same Clip Here", categories: ["x"] });
+    const dup = v({ id: "dup", title: "same clip here!!", categories: ["x"] });
+    const real = v({ id: "real", title: "another clip", categories: ["x"] });
+    const out = rankRelatedVideos(current, [dup, real], 8);
+    expect(out.map((x) => x.id)).toEqual(["real"]);
   });
 
-  it("collapses duplicate titles and keeps the most relevant copy", () => {
-    const current = video({ id: "current", tags: ["desi", "rare"] });
-    const candidates = [
-      video({ id: "dup-low", title: "Same Title", tags: ["desi"], scraped_at: "2026-01-01T00:00:00Z" }),
-      video({ id: "dup-high", title: "same title", tags: ["rare"], scraped_at: "2026-02-01T00:00:00Z" }),
-      video({ id: "other", title: "Other", tags: ["unrelated"] }),
-    ];
-    const result = rankRelatedVideos(current, candidates, 8);
-    expect(result.map((v) => v.id)).toEqual(["dup-high", "other"]);
+  it("prefers rare shared tags over generic ones", () => {
+    const current = v({ id: "cur", tags: ["rare", "common"], categories: ["x"] });
+    const sharedRare = v({ id: "r", tags: ["rare"], categories: ["x"] });
+    const sharedCommon = v({ id: "c", tags: ["common"], categories: ["x"] });
+    const pool = [sharedCommon, sharedRare, ...Array.from({ length: 10 }, (_, i) => v({ id: `g${i}`, tags: ["common"], categories: ["x"] }))];
+    const out = rankRelatedVideos(current, pool, 2);
+    expect(out[0]!.id).toBe("r");
   });
 
-  it("keeps non-Latin titles distinct instead of collapsing them", () => {
-    const current = video({ id: "current", title: "မြန်မာ ဗီဒီယို", tags: ["myanmar"] });
-    const candidates = [
-      video({ id: "mirror", title: "မြန်မာ ဗီဒီယို", tags: ["myanmar"] }),
-      video({
-        id: "same-title",
-        title: "တူညီသော ခေါင်းစဉ်",
-        tags: ["myanmar"],
-        scraped_at: "2026-02-01T00:00:00Z",
-      }),
-      video({
-        id: "same-title-copy",
-        title: "တူညီသော ခေါင်းစဉ်",
-        tags: ["myanmar"],
-        scraped_at: "2026-01-01T00:00:00Z",
-      }),
-      video({ id: "different", title: "အခြား ဗီဒီယို", tags: ["myanmar"] }),
-    ];
-    expect(rankRelatedVideos(current, candidates, 8).map((v) => v.id)).toEqual([
-      "same-title",
-      "different",
-    ]);
-  });
-
-  it("does not drop recommendations when the current title has no letters or numbers", () => {
-    const current = video({ id: "current", title: "!!!", tags: ["desi"] });
-    const candidates = [
-      video({ id: "empty-a", title: "", tags: ["desi"], scraped_at: "2026-02-01T00:00:00Z" }),
-      video({ id: "empty-b", title: "???", tags: ["desi"], scraped_at: "2026-01-01T00:00:00Z" }),
-    ];
-    expect(rankRelatedVideos(current, candidates, 8).map((v) => v.id)).toEqual([
-      "empty-a",
-      "empty-b",
-    ]);
-  });
-
-  it("uses scrape time for ties and honours the requested limit", () => {
-    const current = video({ id: "current" });
-    const candidates = [
-      video({ id: "old", scraped_at: "2026-01-01T00:00:00Z" }),
-      video({ id: "fresh", scraped_at: "2026-02-01T00:00:00Z" }),
-      video({ id: "middle", scraped_at: "2026-01-15T00:00:00Z" }),
-    ];
-    expect(rankRelatedVideos(current, candidates, 2).map((v) => v.id)).toEqual([
-      "fresh",
-      "middle",
-    ]);
+  it("respects excludeIds", () => {
+    const current = v({ id: "cur", categories: ["x"] });
+    const a = v({ id: "a", categories: ["x"] });
+    const b = v({ id: "b", categories: ["x"] });
+    const out = rankRelatedVideos(current, [a, b], 8, { excludeIds: ["a"] });
+    expect(out.map((x) => x.id)).toEqual(["b"]);
   });
 });

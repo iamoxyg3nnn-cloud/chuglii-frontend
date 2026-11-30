@@ -83,6 +83,82 @@ function withResolvedSite(item, siteMap) {
   return { ...item, site: resolveSite(item, siteMap) };
 }
 
+const RECORDING_MIRROR_KEYS = ["thumbnail_mirrors", "sprite_mirrors", "preview_mirrors"];
+
+function nonEmptyMirrorMap(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const entries = Object.entries(value).filter(
+    ([, url]) => typeof url === "string" && url.length > 0,
+  );
+  return entries.length ? Object.fromEntries(entries) : null;
+}
+
+function mergeMirrorMaps(preferred, fallback) {
+  const a = nonEmptyMirrorMap(preferred);
+  const b = nonEmptyMirrorMap(fallback);
+  if (!a) return b;
+  if (!b) return a;
+  return { ...b, ...a };
+}
+
+// Fetch mirror maps from both `recordings` (sparse) and `preview_images` (populated),
+// merged per host so client-side failover receives every surviving CDN mirror.
+async function fetchRecordingMirrors(supabaseUrl, headers, ids) {
+  const mirrorMap = new Map();
+  const uniqueIds = [...new Set((ids || []).filter(Boolean))];
+  if (!uniqueIds.length) return mirrorMap;
+
+  const apply = (id, key, value) => {
+    if (!id) return;
+    let entry = mirrorMap.get(id);
+    if (!entry) mirrorMap.set(id, (entry = {}));
+    const merged = mergeMirrorMaps(entry[key], value);
+    if (merged) entry[key] = merged;
+  };
+
+  for (let i = 0; i < uniqueIds.length; i += 100) {
+    const chunk = uniqueIds.slice(i, i + 100);
+    const inList = chunk.map(encodeURIComponent).join(",");
+    const [recRes, prevRes] = await Promise.all([
+      fetch(`${supabaseUrl}/rest/v1/recordings?select=id,thumbnail_mirrors,sprite_mirrors,preview_mirrors&id=in.(${inList})`, { headers }),
+      fetch(`${supabaseUrl}/rest/v1/preview_images?select=recording_id,thumbnail_mirrors,sprite_mirrors,preview_mirrors&recording_id=in.(${inList})`, { headers }),
+    ]);
+    if (recRes.ok) {
+      for (const row of (await recRes.json()) || []) {
+        for (const key of RECORDING_MIRROR_KEYS) apply(row.id, key, row[key]);
+      }
+    }
+    if (prevRes.ok) {
+      for (const row of (await prevRes.json()) || []) {
+        for (const key of RECORDING_MIRROR_KEYS) apply(row.recording_id, key, row[key]);
+      }
+    }
+  }
+  return mirrorMap;
+}
+
+async function enrichRecordingsWithMirrors(supabaseUrl, headers, rows, siteMap) {
+  const list = Array.isArray(rows) ? rows : [];
+  if (!list.length) return [];
+  const ids = list.map(r => r?.id).filter(Boolean);
+  let mirrorMap = new Map();
+  try {
+    mirrorMap = await fetchRecordingMirrors(supabaseUrl, headers, ids);
+  } catch {
+    // Best effort: still return recordings with resolved site if mirror fetch fails.
+  }
+  return list.map(item => {
+    const mirrors = item?.id ? mirrorMap.get(item.id) : null;
+    if (!mirrors) return withResolvedSite(item, siteMap);
+    const merged = { ...item };
+    for (const key of RECORDING_MIRROR_KEYS) {
+      const value = mirrors[key];
+      if (value && Object.keys(value).length) merged[key] = value;
+    }
+    return withResolvedSite(merged, siteMap);
+  });
+}
+
 // ─── Public playlists (user collections) helpers ─────────────────────────────
 // user_collections / user_collection_items are RLS-protected, so these routes
 // use the service-role key already preferred by handleApi. The response shape
@@ -1859,8 +1935,8 @@ function suggestionScore(label, query) {
 // ═══════════════════════════════════════════════════════════════════════════
 
 const LIVE_SEG_MAX_BYTES = 8 * 1024 * 1024;
-const LIVE_PREFETCH_ON_PLAYLIST = 8;
-const LIVE_PREFETCH_READAHEAD = 4;
+const LIVE_PREFETCH_ON_PLAYLIST = 16;
+const LIVE_PREFETCH_READAHEAD = 10;
 const livePlaylistOrder = new Map(); // base dir -> { urls: [], expires }
 let livePrefetchActive = 0;
 
@@ -1887,7 +1963,7 @@ async function fetchAndCacheSegment(segUrl, log) {
   const cache = caches.default;
   const hit = await cache.match(cacheKey);
   if (hit) return hit;
-  if (livePrefetchActive >= 6) return null; // don't stampede
+  if (livePrefetchActive >= 10) return null; // don't stampede
   livePrefetchActive += 1;
   try {
     const res = await fetch(targetObj.toString(), {
@@ -1958,6 +2034,66 @@ function scheduleSegmentReadAhead(segUrl, log, waitUntil) {
   } catch { /* best effort */ }
 }
 
+// ─── Live playlist edge cache ────────────────────────────────────────────────
+// The playlist is fetched from the throttled origin on every request (~1.7s
+// measured) and is the step the player blocks on before any segment can load.
+// For .cn live playlists (static VOD loops) keep the raw text briefly, keyed by
+// path (token-stripped), so the player's playlist request is edge-speed. The
+// segment tokens inside stay valid far longer than the short TTL.
+const LIVE_PLAYLIST_TTL_MS = 30_000;
+
+function isLivePlaylistUrl(o) {
+  return /\.m3u8$/i.test(o.pathname) && o.hostname.endsWith(".cn");
+}
+function livePlaylistCacheKey(o) {
+  return new Request(`https://chuglii.in/__live-pl${o.pathname}`);
+}
+async function getLivePlaylistText(o) {
+  try {
+    const r = await caches.default.match(livePlaylistCacheKey(o));
+    if (!r) return null;
+    const j = await r.json();
+    if (!j || typeof j.text !== "string" || Date.now() - j.at > LIVE_PLAYLIST_TTL_MS) return null;
+    return j.text;
+  } catch {
+    return null;
+  }
+}
+async function putLivePlaylistText(o, text) {
+  try {
+    await caches.default.put(
+      livePlaylistCacheKey(o),
+      new Response(JSON.stringify({ text, at: Date.now() }), {
+        // Cache API only persists entries with a positive TTL — without this the
+        // stored playlist is treated as immediately expired and never matched.
+        headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=60" },
+      }),
+    );
+  } catch { /* best effort */ }
+}
+
+/** Rewrite every playlist URI (variants, segments, key URIs) through the proxy. */
+function rewritePlaylistToProxy(playlist, playlistBase) {
+  const toProxy = (uri) => {
+    try {
+      return `/api/media?url=${encodeURIComponent(new URL(uri, playlistBase).toString())}`;
+    } catch {
+      return uri;
+    }
+  };
+  return playlist
+    .split(/\r?\n/)
+    .map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith("#")) {
+        return line.replace(/URI="([^"]+)"/g, (_m, uri) => `URI="${toProxy(uri)}"`);
+      }
+      return toProxy(trimmed);
+    })
+    .join("\n");
+}
+
 async function handleApi(request, env, url, ctx) {
   const supabaseUrl = env.SUPABASE_URL || "https://supabase.chuglii.in";
   const supabaseKey = env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_ANON_KEY || "eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJyb2xlIjogImFub24iLCAiaXNzIjogInN1cGFiYXNlIiwgImlhdCI6IDE3MDAwMDAwMDAsICJleHAiOiAyMDE1MzYwMDAwfQ.NSqjip-vQHwHjATurt4ensfmKBHa4Pt5m_dLP909lV8";
@@ -1973,7 +2109,43 @@ async function handleApi(request, env, url, ctx) {
     return handleLiveStreams(env, url);
   }
   if (path === "/api/live/resolve") {
-    return handleLiveResolve(request, env, url);
+    const fresh = url.searchParams.get("fresh") === "1";
+    const cacheKey = new Request(url.toString());
+    // Short edge cache: many viewers hitting the same live id within a few
+    // seconds share one upstream page fetch. `fresh=1` bypasses it (self-heal).
+    if (!fresh) {
+      try {
+        const hitT0 = Date.now();
+        const hit = await caches.default.match(cacheKey);
+        if (hit) {
+          const h = new Headers(hit.headers);
+          h.set("Server-Timing", `resolve;desc="edge-hit";dur=${Date.now() - hitT0}`);
+          return new Response(hit.body, { status: hit.status, headers: h });
+        }
+      } catch { /* treat as miss */ }
+    }
+    const resolveT0 = Date.now();
+    const res = await handleLiveResolve(request, env, url, ctx);
+    try { res.headers.set("Server-Timing", `resolve;desc="origin";dur=${Date.now() - resolveT0}`); } catch { /* immutable headers */ }
+    if (!fresh && ctx && res.status === 200) {
+      try {
+        const body = await res.clone().arrayBuffer();
+        ctx.waitUntil(
+          caches.default.put(
+            cacheKey,
+            new Response(body, {
+              status: 200,
+              headers: {
+                "Content-Type": "application/json",
+                "Cache-Control": "public, max-age=15",
+                "Access-Control-Allow-Origin": "*",
+              },
+            }),
+          ),
+        );
+      } catch { /* best effort */ }
+    }
+    return res;
   }
   if (path.startsWith("/api/live/thumb")) {
     return handleLiveThumb(env, url);
@@ -2151,19 +2323,23 @@ async function handleApi(request, env, url, ctx) {
       // and trigger read-ahead prefetch. Range requests fall through.
       if (!rangeHeader && isLiveSegmentUrl(targetObj)) {
         const cacheKey = liveSegmentCacheKey(targetObj);
+        const hitT0 = Date.now();
         const hit = await caches.default.match(cacheKey);
         if (hit) {
           const headers = new Headers(hit.headers);
           headers.set("Access-Control-Allow-Origin", "*");
           headers.set("X-Live-Seg", "edge-hit");
+          headers.set("Server-Timing", `live-seg;desc="edge-hit";dur=${Date.now() - hitT0}`);
           if (ctx) scheduleSegmentReadAhead(targetObj.toString(), null, (p) => ctx.waitUntil(p));
           return new Response(hit.body, { status: 200, headers });
         }
+        const fetchT0 = Date.now();
         const segRes = await fetchAndCacheSegment(targetObj.toString(), null);
         if (segRes) {
           const headers = new Headers(segRes.headers);
           headers.set("Access-Control-Allow-Origin", "*");
           headers.set("X-Live-Seg", "fetched");
+          headers.set("Server-Timing", `live-seg;desc="origin";dur=${Date.now() - fetchT0}`);
           if (ctx) scheduleSegmentReadAhead(targetObj.toString(), null, (p) => ctx.waitUntil(p));
           return new Response(segRes.body, { status: 200, headers });
         }
@@ -2179,6 +2355,28 @@ async function handleApi(request, env, url, ctx) {
       const fetchUrl = isMediaStream
         ? targetUrl
         : `${targetUrl}${targetUrl.includes("?") ? "&" : "?"}_cf=2`;
+
+      // Live playlists are static loops and the origin is slow (measured ~1.7s
+      // for the playlist alone) — serve a recently cached copy without touching
+      // upstream. This is the biggest time-to-first-frame win.
+      if (!rangeHeader && isLivePlaylistUrl(targetObj)) {
+        const plT0 = Date.now();
+        const cachedPl = await getLivePlaylistText(targetObj);
+        if (cachedPl) {
+          if (ctx) scheduleLivePrefetch(cachedPl, targetUrl, null, (p) => ctx.waitUntil(p));
+          return new Response(rewritePlaylistToProxy(cachedPl, targetUrl), {
+            status: 200,
+            headers: {
+              "Content-Type": "application/vnd.apple.mpegurl",
+              "Cache-Control": "public, max-age=30",
+              "Access-Control-Allow-Origin": "*",
+              "X-Content-Type-Options": "nosniff",
+              "X-Live-Playlist": "edge-hit",
+              "Server-Timing": `playlist;desc="edge-hit";dur=${Date.now() - plT0}`,
+            },
+          });
+        }
+      }
 
       let upstreamRes = await fetch(fetchUrl, {
         headers: {
@@ -2273,36 +2471,25 @@ async function handleApi(request, env, url, ctx) {
       // resolves those against OUR origin and 404s, so every URI is resolved
       // against the playlist URL and wrapped back through this proxy.
       if (rawType.includes("mpegurl") || isPlaylist) {
+        const textT0 = Date.now();
         const playlist = await upstreamRes.text();
+        const textDur = Date.now() - textT0;
         const playlistBase = upstreamRes.url || targetUrl;
-        // Remember segment order + warm the head of the stream at the edge
-        // so playback starts from cache instead of the slow origin.
+        // Cache the raw live playlist briefly at the edge so the player's next
+        // request (and resolve-time prefetch) is instant, and warm the head.
+        if (isLivePlaylistUrl(targetObj) && ctx) {
+          ctx.waitUntil(putLivePlaylistText(targetObj, playlist));
+        }
         if (ctx) scheduleLivePrefetch(playlist, playlistBase, null, (p) => ctx.waitUntil(p));
-        const toProxy = (uri) => {
-          try {
-            return `/api/media?url=${encodeURIComponent(new URL(uri, playlistBase).toString())}`;
-          } catch {
-            return uri;
-          }
-        };
-        const rewritten = playlist
-          .split(/\r?\n/)
-          .map((line) => {
-            const trimmed = line.trim();
-            if (!trimmed) return line;
-            if (trimmed.startsWith("#")) {
-              return line.replace(/URI="([^"]+)"/g, (_m, uri) => `URI="${toProxy(uri)}"`);
-            }
-            return toProxy(trimmed);
-          })
-          .join("\n");
-        return new Response(rewritten, {
+        return new Response(rewritePlaylistToProxy(playlist, playlistBase), {
           status: 200,
           headers: {
             "Content-Type": "application/vnd.apple.mpegurl",
             "Cache-Control": "public, max-age=30",
             "Access-Control-Allow-Origin": "*",
             "X-Content-Type-Options": "nosniff",
+            "X-Live-Playlist": "upstream",
+            "Server-Timing": `playlist;desc="origin";dur=${textDur}`,
           },
         });
       }
@@ -2315,6 +2502,7 @@ async function handleApi(request, env, url, ctx) {
         streamHeaders.set("Content-Type", rawType || "application/octet-stream");
         streamHeaders.set("Accept-Ranges", "bytes");
         streamHeaders.set("Access-Control-Allow-Origin", "*");
+        streamHeaders.set("Server-Timing", 'media;desc="upstream"');
         const contentRange = upstreamRes.headers.get("content-range");
         if (contentRange) streamHeaders.set("Content-Range", contentRange);
         const contentLength = upstreamRes.headers.get("content-length");
@@ -4765,7 +4953,7 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
       getSiteMap(supabaseUrl, postgrestHeaders),
     ]);
     const data = await res.json();
-    const enriched = (data || []).map(item => withResolvedSite(item, siteMap));
+    const enriched = await enrichRecordingsWithMirrors(supabaseUrl, postgrestHeaders, data || [], siteMap);
     return jsonResponse({
       data: enriched,
       total: enriched.length,
@@ -4842,7 +5030,7 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
       if (totalStr && totalStr !== "*") total = parseInt(totalStr, 10);
     }
 
-    const enriched = data.map(item => withResolvedSite(item, siteMap));
+    const enriched = await enrichRecordingsWithMirrors(supabaseUrl, postgrestHeaders, data, siteMap);
 
     return jsonResponse({
       data: enriched,
@@ -4859,17 +5047,59 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
   // GET /api/recordings/related
   if (path === "/api/recordings/related") {
     const limit = Math.min(24, Math.max(1, parseInt(url.searchParams.get("limit") || "8", 10)));
-    const username = url.searchParams.get("username");
-    let restUrl = `${supabaseUrl}/rest/v1/linked_recordings?select=id,username,timestamp,room_title,tags,viewers,resolution,framerate,filesize,duration,gender,thumbnail_url,sprite_url,preview_url&limit=${limit}&order=timestamp.desc`;
-    if (username) {
-      restUrl += `&username=eq.${encodeURIComponent(username)}`;
+    const id = url.searchParams.get("id") || "";
+    let username = url.searchParams.get("username") || "";
+    let tags = [];
+    // Resolve the current item's performer + tags so "related" is actually
+    // related (it used to return the global newest list when only ?id was given).
+    if (id) {
+      try {
+        const cur = await fetch(
+          `${supabaseUrl}/rest/v1/linked_recordings?id=eq.${encodeURIComponent(id)}&select=username,tags&limit=1`,
+          { headers: postgrestHeaders },
+        );
+        if (cur.ok) {
+          const [row] = await cur.json();
+          if (row) {
+            if (!username) username = row.username || "";
+            tags = Array.isArray(row.tags) ? row.tags : [];
+          }
+        }
+      } catch { /* fall back to newest excluding self */ }
     }
+    const cleanTags = tags
+      .filter((t) => typeof t === "string" && t && !/[",{}]/.test(t))
+      .slice(0, 3);
+    const poolLimit = Math.max(limit * 3, 24);
+    let restUrl = `${supabaseUrl}/rest/v1/linked_recordings?select=id,username,timestamp,room_title,tags,viewers,resolution,framerate,filesize,duration,gender,thumbnail_url,sprite_url,preview_url&limit=${poolLimit}&order=timestamp.desc`;
+    // Isolate to the same performer and/or shared tags.
+    if (username && cleanTags.length > 0) {
+      restUrl += `&or=(username.eq.${encodeURIComponent(username)},tags.ov.{${cleanTags.join(",")}})`;
+    } else if (username) {
+      restUrl += `&username=eq.${encodeURIComponent(username)}`;
+    } else if (cleanTags.length > 0) {
+      restUrl += `&tags=ov.{${cleanTags.join(",")}}`;
+    }
+    if (id) restUrl += `&id=neq.${encodeURIComponent(id)}`;
     const [res, siteMap] = await Promise.all([
       fetch(restUrl, { headers: postgrestHeaders }),
       getSiteMap(supabaseUrl, postgrestHeaders),
     ]);
-    const data = await res.json();
-    return jsonResponse((data || []).map(item => withResolvedSite(item, siteMap)));
+    const data = res.ok ? (await res.json()) || [] : [];
+    // Rank: same performer first, then shared-tag count, then recency.
+    const tagSet = new Set(cleanTags.map((t) => t.toLowerCase()));
+    const scored = (data || []).map((item) => {
+      const itags = Array.isArray(item.tags) ? item.tags.map((t) => String(t).toLowerCase()) : [];
+      const shared = itags.reduce((n, t) => n + (tagSet.has(t) ? 1 : 0), 0);
+      const sameUser = username && item.username === username ? 2 : 0;
+      return { item, s: shared + sameUser };
+    });
+    scored.sort((a, b) => b.s - a.s);
+    const topItems = scored.slice(0, limit).map(({ item }) => item);
+    const out = await enrichRecordingsWithMirrors(supabaseUrl, postgrestHeaders, topItems, siteMap);
+    return jsonResponse(out, 200, {
+      "Cache-Control": "public, s-maxage=120, stale-while-revalidate=300",
+    });
   }
 
   // GET /api/recordings/:id
@@ -4886,7 +5116,8 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
     const rows = await res.json();
     if (!rows || rows.length === 0) return errorResponse("Recording not found", 404);
     const item = rows[0];
-    return jsonResponse(withResolvedSite(item, siteMap), 200, {
+    const [enriched] = await enrichRecordingsWithMirrors(supabaseUrl, postgrestHeaders, [item], siteMap);
+    return jsonResponse(enriched, 200, {
       "Cache-Control": "public, s-maxage=120, stale-while-revalidate=300",
     });
   }
@@ -4949,9 +5180,10 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
     const chan = await chanRes.json();
     const recs = await recRes.json();
     const performer = chan[0] || { username, display_name: username };
+    const enrichedRecs = await enrichRecordingsWithMirrors(supabaseUrl, postgrestHeaders, recs || [], siteMap);
     return jsonResponse({
       performer: withResolvedSite(performer, siteMap),
-      recordings: (recs || []).map(item => withResolvedSite(item, siteMap)),
+      recordings: enrichedRecs,
       totalRecordings: recs ? recs.length : 0,
     });
   }
@@ -4959,6 +5191,468 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
   // GET /api/requests
   if (path === "/api/requests") {
     return jsonResponse({ requests: [], total: 0 });
+  }
+
+  // ── Reactions ─────────────────────────────────────────────────────────────
+  // GET  /api/reactions?recording_id=&session_id=
+  // GET  /api/recordings/:id/reactions?session_id=
+  // POST /api/reactions           body: {recording_id, type, session_id}
+  // POST /api/recordings/:id/reactions  body: {type, session_id}
+  const reactionsQueryMatch = path === "/api/reactions";
+  const reactionsNestedGet = path.match(/^\/api\/recordings\/([a-zA-Z0-9_-]+)\/reactions$/);
+
+  if (reactionsQueryMatch || reactionsNestedGet) {
+    async function getReactionCounts(recordingId) {
+      const rpcRes = await fetch(`${supabaseUrl}/rest/v1/rpc/get_reaction_counts`, {
+        method: "POST",
+        headers: { ...postgrestHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ p_recording_id: recordingId }),
+      });
+      if (rpcRes.ok) {
+        const data = await rpcRes.json();
+        const row = Array.isArray(data) ? data[0] : data;
+        return { likes: Number(row?.likes ?? 0), dislikes: Number(row?.dislikes ?? 0) };
+      }
+      // Fallback: count rows directly
+      const r2 = await fetch(
+        `${supabaseUrl}/rest/v1/reactions?recording_id=eq.${encodeURIComponent(recordingId)}&select=type`,
+        { headers: postgrestHeaders },
+      );
+      if (!r2.ok) throw new Error(`reactions fetch failed: ${r2.status}`);
+      const rows = await r2.json();
+      let likes = 0, dislikes = 0;
+      for (const row of rows) {
+        if (row.type === "like") likes++;
+        else if (row.type === "dislike") dislikes++;
+      }
+      return { likes, dislikes };
+    }
+
+    async function getUserReaction(recordingId, sessionId) {
+      const r = await fetch(
+        `${supabaseUrl}/rest/v1/reactions?recording_id=eq.${encodeURIComponent(recordingId)}&session_id=eq.${encodeURIComponent(sessionId)}&select=type&limit=1`,
+        { headers: postgrestHeaders },
+      );
+      if (!r.ok) return null;
+      const rows = await r.json();
+      return rows[0]?.type ?? null;
+    }
+
+    if (request.method === "GET") {
+      try {
+        const recordingId = reactionsNestedGet ? reactionsNestedGet[1] : url.searchParams.get("recording_id");
+        const sessionId = url.searchParams.get("session_id") || null;
+        if (!recordingId) return errorResponse("recording_id is required", 400);
+        const [counts, user_reaction] = await Promise.all([
+          getReactionCounts(recordingId),
+          sessionId ? getUserReaction(recordingId, sessionId) : Promise.resolve(null),
+        ]);
+        return jsonResponse({ ...counts, user_reaction }, 200, { "Cache-Control": "no-store" });
+      } catch {
+        return errorResponse("Failed to fetch reactions", 500);
+      }
+    }
+
+    if (request.method === "POST") {
+      try {
+        const body = await request.json();
+        const recordingId = reactionsNestedGet ? reactionsNestedGet[1] : body.recording_id;
+        const { type, session_id } = body;
+        if (!recordingId || !type || !session_id) {
+          return errorResponse("recording_id, type, and session_id are required", 400);
+        }
+        if (type !== "like" && type !== "dislike") {
+          return errorResponse("type must be 'like' or 'dislike'", 400);
+        }
+
+        const existingRes = await fetch(
+          `${supabaseUrl}/rest/v1/reactions?recording_id=eq.${encodeURIComponent(recordingId)}&session_id=eq.${encodeURIComponent(session_id)}&select=id,type&limit=1`,
+          { headers: postgrestHeaders },
+        );
+        if (!existingRes.ok) return errorResponse("Failed to process reaction", 500);
+        const existing = (await existingRes.json())[0] || null;
+
+        let writeRes;
+        if (existing) {
+          if (existing.type === type) {
+            writeRes = await fetch(
+              `${supabaseUrl}/rest/v1/reactions?recording_id=eq.${encodeURIComponent(recordingId)}&session_id=eq.${encodeURIComponent(session_id)}`,
+              { method: "DELETE", headers: postgrestHeaders },
+            );
+          } else {
+            writeRes = await fetch(
+              `${supabaseUrl}/rest/v1/reactions?recording_id=eq.${encodeURIComponent(recordingId)}&session_id=eq.${encodeURIComponent(session_id)}`,
+              {
+                method: "PATCH",
+                headers: { ...postgrestHeaders, "Content-Type": "application/json" },
+                body: JSON.stringify({ type }),
+              },
+            );
+          }
+        } else {
+          writeRes = await fetch(`${supabaseUrl}/rest/v1/reactions`, {
+            method: "POST",
+            headers: { ...postgrestHeaders, "Content-Type": "application/json", "Prefer": "return=minimal" },
+            body: JSON.stringify({ recording_id: recordingId, session_id, type }),
+          });
+        }
+        if (!writeRes.ok) {
+          return errorResponse("Failed to process reaction", writeRes.status >= 500 ? 503 : 500);
+        }
+
+        const [counts, user_reaction] = await Promise.all([
+          getReactionCounts(recordingId),
+          getUserReaction(recordingId, session_id),
+        ]);
+        return jsonResponse({ ...counts, user_reaction }, 200, { "Cache-Control": "no-store" });
+      } catch {
+        return errorResponse("Failed to process reaction", 500);
+      }
+    }
+  }
+
+  // ── Comments ───────────────────────────────────────────────────────────────
+  // GET  /api/comments?recording_id=&sort=new&session_id=&page=&limit=
+  // POST /api/comments              body: {recording_id, author, content, session_id}
+  // POST /api/comments/:commentId/replies  body: {author, content, session_id}
+  // POST /api/comments/:commentId/like     body: {session_id}
+  if (path === "/api/comments" || path.match(/^\/api\/comments\/\d+(\/replies|\/like)?$/)) {
+    function buildCommentTree(rows, likedSet) {
+      const map = new Map();
+      const roots = [];
+      for (const row of rows) {
+        const id = Number(row.id);
+        map.set(id, {
+          id,
+          recording_id: row.recording_id,
+          parent_id: row.parent_id != null ? Number(row.parent_id) : null,
+          author: row.deleted ? "[deleted]" : row.author,
+          content: row.deleted ? "[comment removed]" : row.content,
+          deleted: row.deleted ?? false,
+          likes: Number(row.likes ?? 0),
+          user_liked: likedSet ? likedSet.has(id) : false,
+          created_at: row.created_at,
+          replies: [],
+        });
+      }
+      for (const row of rows) {
+        const node = map.get(Number(row.id));
+        const parentId = row.parent_id != null ? Number(row.parent_id) : null;
+        if (parentId && map.has(parentId)) map.get(parentId).replies.push(node);
+        else roots.push(node);
+      }
+      return roots;
+    }
+
+    async function fetchLikesForComments(commentIds, sessionId) {
+      const likeCounts = new Map();
+      const likedBySession = new Map();
+      for (let i = 0; i < commentIds.length; i += 1000) {
+        const chunk = commentIds.slice(i, i + 1000);
+        const rpcRes = await fetch(`${supabaseUrl}/rest/v1/rpc/get_comment_like_stats`, {
+          method: "POST",
+          headers: { ...postgrestHeaders, "Content-Type": "application/json" },
+          body: JSON.stringify({ p_comment_ids: chunk, p_session_id: sessionId || null }),
+        });
+        if (rpcRes.ok) {
+          const aggregateRows = await rpcRes.json();
+          for (const row of aggregateRows || []) {
+            const commentId = Number(row.comment_id);
+            likeCounts.set(commentId, Number(row.like_count ?? 0));
+            if (sessionId && row.user_liked) {
+              likedBySession.set(commentId, new Set([sessionId]));
+            }
+          }
+          continue;
+        }
+        const likesRes = await fetch(
+          `${supabaseUrl}/rest/v1/comment_likes?comment_id=in.(${chunk.join(",")})&select=comment_id,session_id`,
+          { headers: postgrestHeaders },
+        );
+        if (!likesRes.ok) throw new Error(`comment_likes fetch failed: ${likesRes.status}`);
+        const data = await likesRes.json();
+        for (const row of data || []) {
+          likeCounts.set(row.comment_id, (likeCounts.get(row.comment_id) || 0) + 1);
+          let sessions = likedBySession.get(row.comment_id);
+          if (!sessions) {
+            sessions = new Set();
+            likedBySession.set(row.comment_id, sessions);
+          }
+          sessions.add(row.session_id);
+        }
+      }
+      return { likeCounts, likedBySession };
+    }
+
+    // GET /api/comments
+    if (path === "/api/comments" && request.method === "GET") {
+      try {
+        const recording_id = url.searchParams.get("recording_id");
+        const sort = url.searchParams.get("sort") || "new";
+        const session_id = url.searchParams.get("session_id") || null;
+        if (!recording_id) return errorResponse("recording_id is required", 400);
+
+        const pageParam = url.searchParams.get("page");
+        const limitParam = url.searchParams.get("limit");
+        const hasPagination = pageParam !== null && limitParam !== null;
+        const page = hasPagination ? Math.max(1, parseInt(pageParam, 10) || 1) : 1;
+        const limit = hasPagination ? Math.min(100, Math.max(1, parseInt(limitParam, 10) || 50)) : 0;
+        const offset = hasPagination ? (page - 1) * limit : 0;
+
+        if (hasPagination) {
+          const feedRes = await fetch(`${supabaseUrl}/rest/v1/rpc/get_comment_feed`, {
+            method: "POST",
+            headers: { ...postgrestHeaders, "Content-Type": "application/json" },
+            body: JSON.stringify({
+              p_recording_id: recording_id,
+              p_sort: sort,
+              p_offset: offset,
+              p_limit: limit,
+              p_session_id: session_id,
+            }),
+          });
+          if (feedRes.ok) {
+            const feedRows = (await feedRes.json()) || [];
+            let total = Number(feedRows[0]?.total ?? 0);
+            if (feedRows.length === 0) {
+              const countRes = await fetch(
+                `${supabaseUrl}/rest/v1/comments?recording_id=eq.${encodeURIComponent(recording_id)}&select=id&limit=1`,
+                { headers: { ...postgrestHeaders, "Prefer": "count=exact" } },
+              );
+              if (countRes.ok) {
+                const countHeader = countRes.headers.get("content-range");
+                const parsed = countHeader ? parseInt(countHeader.split("/")[1], 10) : 0;
+                total = Number.isFinite(parsed) ? parsed : 0;
+              }
+            }
+            const windowRows = feedRows.map(({ total: _total, user_liked: _userLiked, ...row }) => ({
+              ...row,
+              likes: Number(row.likes ?? 0),
+            }));
+            const likedSet = session_id
+              ? new Set(feedRows.filter(row => row.user_liked).map(row => Number(row.id)))
+              : undefined;
+            const tree = buildCommentTree(windowRows, likedSet);
+            const totalPages = Math.ceil(total / limit) || 1;
+            return jsonResponse({ data: tree, total, page, limit, totalPages }, 200, { "Cache-Control": "no-store" });
+          }
+        }
+
+        // Fallback / unpaginated path (note: comments table has no `likes` column)
+        const allRows = [];
+        for (let start = 0; ; start += 1000) {
+          const r = await fetch(
+            `${supabaseUrl}/rest/v1/comments?recording_id=eq.${encodeURIComponent(recording_id)}&select=id,recording_id,parent_id,author,content,deleted,created_at&order=id.asc&offset=${start}&limit=1000`,
+            { headers: postgrestHeaders },
+          );
+          if (!r.ok) return errorResponse("Failed to fetch comments", 500);
+          const batch = await r.json();
+          allRows.push(...batch);
+          if (batch.length < 1000) break;
+        }
+
+        const total = allRows.length;
+        const fallbackLimit = hasPagination ? limit : total || 50;
+        const totalPages = hasPagination ? Math.ceil(total / fallbackLimit) || 1 : 1;
+
+        const commentIds = allRows.map(r2 => Number(r2.id));
+        const { likeCounts, likedBySession } = commentIds.length > 0
+          ? await fetchLikesForComments(commentIds, session_id)
+          : { likeCounts: new Map(), likedBySession: new Map() };
+
+        const likedSet = session_id
+          ? new Set(commentIds.filter(id => likedBySession.get(id)?.has(session_id)))
+          : undefined;
+
+        allRows.sort((a, b) => {
+          const pa = a.parent_id == null ? 0 : 1;
+          const pb = b.parent_id == null ? 0 : 1;
+          if (pa !== pb) return pa - pb;
+          if (sort === "top") {
+            const la = likeCounts.get(Number(a.id)) || 0;
+            const lb = likeCounts.get(Number(b.id)) || 0;
+            if (la !== lb) return lb - la;
+          }
+          const ta = new Date(a.created_at).getTime();
+          const tb = new Date(b.created_at).getTime();
+          if (ta !== tb) return sort === "old" ? ta - tb : tb - ta;
+          return 0;
+        });
+
+        const fallbackOffset = (page - 1) * fallbackLimit;
+        const windowRows = allRows.slice(fallbackOffset, fallbackOffset + fallbackLimit).map(r2 => ({
+          ...r2,
+          likes: likeCounts.get(Number(r2.id)) || 0,
+        }));
+        const tree = buildCommentTree(windowRows, likedSet);
+
+        if (hasPagination) {
+          return jsonResponse({ data: tree, total, page, limit: fallbackLimit, totalPages }, 200, { "Cache-Control": "no-store" });
+        }
+        return jsonResponse(tree, 200, { "Cache-Control": "no-store" });
+      } catch {
+        return errorResponse("Failed to fetch comments", 500);
+      }
+    }
+
+    // POST /api/comments
+    if (path === "/api/comments" && request.method === "POST") {
+      try {
+        const body = await request.json();
+        const { recording_id, author, content, session_id } = body;
+        if (!recording_id || !content?.trim() || !session_id) {
+          return errorResponse("recording_id, content, and session_id are required", 400);
+        }
+        const safeAuthor = (author?.trim() || "Anonymous").slice(0, 100);
+        const safeContent = content.trim().slice(0, 5000);
+        const r = await fetch(
+          `${supabaseUrl}/rest/v1/comments?select=id,recording_id,parent_id,author,content,deleted,created_at`,
+          {
+            method: "POST",
+            headers: { ...postgrestHeaders, "Content-Type": "application/json", "Prefer": "return=representation" },
+            body: JSON.stringify({ recording_id, author: safeAuthor, content: safeContent, session_id }),
+          },
+        );
+        if (!r.ok) return errorResponse("Failed to post comment", 500);
+        const rows = await r.json();
+        const row = Array.isArray(rows) ? rows[0] : rows;
+        return jsonResponse({ ...row, likes: 0, user_liked: false, replies: [] }, 201, { "Cache-Control": "no-store" });
+      } catch {
+        return errorResponse("Failed to post comment", 500);
+      }
+    }
+
+    // POST /api/comments/:commentId/replies
+    const replyMatch = path.match(/^\/api\/comments\/(\d+)\/replies$/);
+    if (replyMatch && request.method === "POST") {
+      try {
+        const commentId = parseInt(replyMatch[1], 10);
+        const body = await request.json();
+        const { author, content, session_id } = body;
+        if (isNaN(commentId) || !content?.trim() || !session_id) {
+          return errorResponse("Valid commentId, content, and session_id are required", 400);
+        }
+
+        const parentRes = await fetch(
+          `${supabaseUrl}/rest/v1/comments?id=eq.${commentId}&select=id,recording_id,parent_id&limit=1`,
+          { headers: postgrestHeaders },
+        );
+        if (!parentRes.ok) return errorResponse("Failed to post reply", 500);
+        const parentRows = await parentRes.json();
+        if (!parentRows.length) return errorResponse("Comment not found", 404);
+        const parent = parentRows[0];
+        const rootId = parent.parent_id != null ? Number(parent.parent_id) : commentId;
+        const safeAuthor = (author?.trim() || "Anonymous").slice(0, 100);
+        const safeContent = content.trim().slice(0, 5000);
+
+        const r = await fetch(
+          `${supabaseUrl}/rest/v1/comments?select=id,recording_id,parent_id,author,content,deleted,created_at`,
+          {
+            method: "POST",
+            headers: { ...postgrestHeaders, "Content-Type": "application/json", "Prefer": "return=representation" },
+            body: JSON.stringify({ recording_id: parent.recording_id, parent_id: rootId, author: safeAuthor, content: safeContent, session_id }),
+          },
+        );
+        if (!r.ok) return errorResponse("Failed to post reply", 500);
+        const rows = await r.json();
+        const row = Array.isArray(rows) ? rows[0] : rows;
+        return jsonResponse({ ...row, likes: 0, user_liked: false, replies: [] }, 201, { "Cache-Control": "no-store" });
+      } catch {
+        return errorResponse("Failed to post reply", 500);
+      }
+    }
+
+    // POST /api/comments/:commentId/like
+    const likeMatch = path.match(/^\/api\/comments\/(\d+)\/like$/);
+    if (likeMatch && request.method === "POST") {
+      try {
+        const commentId = parseInt(likeMatch[1], 10);
+        const body = await request.json();
+        const { session_id } = body;
+        if (isNaN(commentId) || !session_id) {
+          return errorResponse("Valid commentId and session_id are required", 400);
+        }
+
+        const existingRes = await fetch(
+          `${supabaseUrl}/rest/v1/comment_likes?comment_id=eq.${commentId}&session_id=eq.${encodeURIComponent(session_id)}&select=id&limit=1`,
+          { headers: postgrestHeaders },
+        );
+        if (!existingRes.ok) return errorResponse("Failed to update like", 500);
+        const existing = (await existingRes.json())[0] || null;
+
+        let writeRes;
+        if (existing) {
+          writeRes = await fetch(
+            `${supabaseUrl}/rest/v1/comment_likes?comment_id=eq.${commentId}&session_id=eq.${encodeURIComponent(session_id)}`,
+            { method: "DELETE", headers: postgrestHeaders },
+          );
+        } else {
+          writeRes = await fetch(`${supabaseUrl}/rest/v1/comment_likes`, {
+            method: "POST",
+            headers: { ...postgrestHeaders, "Content-Type": "application/json", "Prefer": "return=minimal" },
+            body: JSON.stringify({ comment_id: commentId, session_id }),
+          });
+          // Ignore 409 unique constraint conflict just like Express ignores 23505
+          if (writeRes.status === 409) writeRes = { ok: true };
+        }
+        if (!writeRes.ok) return errorResponse("Failed to update like", 500);
+
+        const countRes = await fetch(
+          `${supabaseUrl}/rest/v1/comment_likes?comment_id=eq.${commentId}&select=id&limit=1`,
+          { headers: { ...postgrestHeaders, "Prefer": "count=exact" } },
+        );
+        if (!countRes.ok) return errorResponse("Failed to update like", 500);
+        const countHeader = countRes.headers.get("content-range");
+        const count = countHeader ? parseInt(countHeader.split("/")[1], 10) || 0 : 0;
+        return jsonResponse({ likes: count, liked: !existing }, 200, { "Cache-Control": "no-store" });
+      } catch {
+        return errorResponse("Failed to update like", 500);
+      }
+    }
+  }
+
+  // ── View counting ──────────────────────────────────────────────────────────
+  // POST /api/recordings/:id/view
+  const viewMatch = path.match(/^\/api\/recordings\/([^/]+)\/view$/);
+  if (viewMatch && request.method === "POST") {
+    const id = viewMatch[1];
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
+      return errorResponse("Invalid recording id", 400);
+    }
+    try {
+      const rpcRes = await fetch(`${supabaseUrl}/rest/v1/rpc/increment_viewer_count`, {
+        method: "POST",
+        headers: { ...postgrestHeaders, "Content-Type": "application/json" },
+        body: JSON.stringify({ p_recording_id: id }),
+      });
+      if (rpcRes.ok) {
+        const viewers = await rpcRes.json();
+        if (typeof viewers === "number") {
+          return jsonResponse({ viewers }, 200, { "Cache-Control": "no-store" });
+        }
+      }
+      // Fallback if RPC returned null (not found) or RPC is missing
+      const fetchRes = await fetch(
+        `${supabaseUrl}/rest/v1/recordings?id=eq.${encodeURIComponent(id)}&select=viewers&limit=1`,
+        { headers: postgrestHeaders },
+      );
+      if (!fetchRes.ok) return errorResponse("Failed to record view", 500);
+      const rows = await fetchRes.json();
+      if (!rows.length) return errorResponse("Recording not found", 404);
+      const newCount = (Number(rows[0].viewers) || 0) + 1;
+      const patchRes = await fetch(
+        `${supabaseUrl}/rest/v1/recordings?id=eq.${encodeURIComponent(id)}`,
+        {
+          method: "PATCH",
+          headers: { ...postgrestHeaders, "Content-Type": "application/json", "Prefer": "return=minimal" },
+          body: JSON.stringify({ viewers: newCount }),
+        },
+      );
+      if (!patchRes.ok) return errorResponse("Failed to record view", 500);
+      return jsonResponse({ viewers: newCount }, 200, { "Cache-Control": "no-store" });
+    } catch {
+      return errorResponse("Failed to record view", 500);
+    }
   }
 
   // Fallback for unknown /api/* -> 404 JSON instead of HTML!
@@ -4983,6 +5677,20 @@ async function liveQuery(env, select) {
   );
   if (!res.ok) throw new Error(`live_streams query ${res.status}`);
   return res.json();
+}
+
+/** Fetch exactly one live_streams row by id (resolve is called per viewer, so
+ *  pulling the whole catalogue just to .find() one row was wasteful). */
+async function liveQueryOne(env, select, id) {
+  const supabaseUrl = env.SUPABASE_URL || "https://supabase.chuglii.in";
+  const supabaseKey = env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_ANON_KEY;
+  const res = await fetch(
+    `${supabaseUrl}/rest/v1/live_streams?select=${encodeURIComponent(select)}&id=eq.${encodeURIComponent(id)}&limit=1`,
+    { headers: { apikey: supabaseKey, Authorization: `Bearer ${supabaseKey}` } },
+  );
+  if (!res.ok) throw new Error(`live_streams query ${res.status}`);
+  const rows = await res.json();
+  return Array.isArray(rows) ? rows[0] || null : null;
 }
 
 // GET /api/live/streams — same shape the frontend already consumes.
@@ -5012,13 +5720,12 @@ async function handleLiveStreams(env, url) {
 }
 
 // GET /api/live/resolve?id= — mint the playback source for one video.
-async function handleLiveResolve(request, env, url) {
+async function handleLiveResolve(request, env, url, ctx) {
   const id = url.searchParams.get("id") || "";
   if (!/^\d{1,7}$/.test(id)) return errorResponse("Invalid id", 400);
   const fresh = url.searchParams.get("fresh") === "1";
   try {
-    const rows = await liveQuery(env, "id,storage_path,duration_secs");
-    const row = rows.find((r) => String(r.id) === id);
+    const row = await liveQueryOne(env, "id,storage_path,duration_secs", id);
     const base = LIVE_REMUX_BASE(env);
     if (row && row.storage_path && base) {
       const m3u8 = `${base}/${row.storage_path}/index.m3u8`;
@@ -5047,10 +5754,27 @@ async function handleLiveResolve(request, env, url) {
     const cfg = JSON.parse(cfgMatch[1]);
     const m3u8 = cfg.video?.url;
     if (!m3u8 || !/^https?:\/\//.test(m3u8)) throw new Error("no m3u8");
+    // Warm the playlist + head at the edge NOW, so the player's very next
+    // playlist request is served from cache instead of a ~1.7s origin fetch.
+    if (ctx) {
+      ctx.waitUntil((async () => {
+        try {
+          const pl = await fetch(m3u8, {
+            headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120.0.0.0 Safari/537.36", "Referer": "https://chuglii.in/" },
+          });
+          if (!pl.ok) return;
+          const text = await pl.text();
+          await putLivePlaylistText(new URL(m3u8), text);
+          scheduleLivePrefetch(text, new URL(m3u8).toString(), null, (p) => ctx.waitUntil(p));
+        } catch { /* best effort */ }
+      })());
+    }
     return jsonResponse({
       stream: { id, m3u8_url: m3u8, poster_url: cfg.video?.pic || null, live: cfg.live === true },
       cached: false,
-      remux: { status: row ? "queued" : "unknown" },
+      // No LIVE_REMUX_BASE => remux will never become ready; report "disabled"
+      // so the client stops polling instead of asking every 20s forever.
+      remux: { status: base ? (row ? "queued" : "unknown") : "disabled" },
     });
   } catch (err) {
     return errorResponse(err.message || "resolve failed", 502);
@@ -5075,19 +5799,36 @@ async function handleLiveThumb(env, url) {
   } catch {
     return new Response("Bad url", { status: 400 });
   }
-  if (parsed.hostname !== "pic.biacea.cn") return new Response("Bad host", { status: 400 });
+  // Cover CDN hosts rotate (pic.biacea.cn → pic.vojggi.cn → …). Accept the
+  // pic.* mirror family instead of a single pinned host, or every cover 400s.
+  if (!/^pic\.[a-z0-9-]+\.(cn|com|net)$/i.test(parsed.hostname)) {
+    return new Response("Bad host", { status: 400 });
+  }
   try {
     const res = await fetch(parsed.toString(), {
       headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/120.0.0.0" },
     });
     if (!res.ok) return new Response("Upstream error", { status: 404 });
     const enc = new Uint8Array(await res.arrayBuffer());
-    const key = await crypto.subtle.importKey("raw", LIVE_COVER_KEY, "AES-CBC", false, ["decrypt"]);
-    const dec = await crypto.subtle.decrypt({ name: "AES-CBC", iv: LIVE_COVER_IV }, key, enc);
-    return new Response(dec, {
+    let out = enc;
+    // Covers are AES-128-CBC encrypted at rest; decrypt. If a future host
+    // serves plain JPEG, keep it as-is.
+    if (!(enc.length > 2 && enc[0] === 0xff && enc[1] === 0xd8)) {
+      try {
+        const key = await crypto.subtle.importKey("raw", LIVE_COVER_KEY, "AES-CBC", false, ["decrypt"]);
+        out = new Uint8Array(
+          await crypto.subtle.decrypt({ name: "AES-CBC", iv: LIVE_COVER_IV }, key, enc),
+        );
+      } catch { /* leave enc; validated below */ }
+    }
+    if (!(out.length > 2 && out[0] === 0xff && out[1] === 0xd8)) {
+      return new Response("Not an image", { status: 404 });
+    }
+    return new Response(out, {
       headers: {
         "Content-Type": "image/jpeg",
         "Cache-Control": "public, max-age=86400, s-maxage=604800, immutable",
+        "Access-Control-Allow-Origin": "*",
       },
     });
   } catch {

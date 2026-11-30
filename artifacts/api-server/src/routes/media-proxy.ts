@@ -203,10 +203,10 @@ async function acquirePrefetchSlot(): Promise<() => void> {
   });
 }
 
-// playlist base directory → ordered absolute segment URLs (TTL-bound)
+// playlist base directory → ordered segment URLs (TTL-bound) + O(1) url→index
 const playlistSegments = new Map<
   string,
-  { urls: string[]; expires: number }
+  { urls: string[]; index: Map<string, number>; expires: number }
 >();
 
 function isHlsSegmentUrl(u: URL): boolean {
@@ -278,8 +278,17 @@ async function prefetchSegment(
   if (segmentInflight.has(url) || prefetchActive.has(url)) return;
   prefetchActive.add(url);
   try {
-    const release = await acquirePrefetchSlot();
+    // Go through the per-host gate like real requests do: unbounded background
+    // prefetch would otherwise exceed HOST_MAX_CONCURRENT and get the host to
+    // throttle the viewer's real segment fetches.
+    const releaseSlot = await acquirePrefetchSlot();
+    let releaseHost: (() => void) | null = null;
     try {
+      releaseHost = await acquireHostGate(
+        new URL(url).hostname,
+        CONNECTION_TIMEOUT_MS,
+      );
+      if (!releaseHost) return;
       const res = await fetch(url, {
         headers,
         signal: AbortSignal.timeout(SEGMENT_TIMEOUT_MS),
@@ -290,7 +299,8 @@ async function prefetchSegment(
       const buf = await readBodyBounded(res, SEGMENT_MAX_BYTES);
       cacheSegment(url, buf, contentType);
     } finally {
-      release();
+      releaseHost?.();
+      releaseSlot();
     }
   } catch (err) {
     log?.debug?.({ err, url }, "segment prefetch failed (best effort)");
@@ -310,8 +320,11 @@ function prefetchPlaylistHead(
     const urls = parsePlaylistSegments(text, playlistBase);
     if (!urls.length) return;
     const baseDir = playlistBase.slice(0, playlistBase.lastIndexOf("/") + 1);
+    const index = new Map<string, number>();
+    for (let i = 0; i < urls.length; i++) index.set(urls[i]!, i);
     playlistSegments.set(baseDir, {
       urls,
+      index,
       expires: Date.now() + 30 * 60_000,
     });
     if (playlistSegments.size > 50) {
@@ -340,8 +353,8 @@ function scheduleSegmentReadAhead(
         continue;
       }
       if (!segmentUrl.startsWith(baseDir)) continue;
-      const idx = entry.urls.indexOf(segmentUrl);
-      if (idx < 0) continue;
+      const idx = entry.index.get(segmentUrl);
+      if (idx === undefined) continue;
       for (
         let i = idx + 1;
         i <= idx + PREFETCH_READAHEAD && i < entry.urls.length;

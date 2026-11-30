@@ -1,13 +1,14 @@
 /**
  * Mirror fallback utility.
  * Builds an ordered list of URLs to try: primary first, then mirrors in priority order.
- * Host priority: Catbox > Pixhost > ImgChest > iili.io/freeimage.host (most reliable first)
+ * Host priority: Catbox > Pixhost > ImgChest > ImgPile > iili.io/freeimage.host (most reliable first)
  */
 
 export const MIRROR_HOST_PRIORITY = [
   "Catbox",
   "Pixhost", 
   "ImgChest",
+  "ImgPile",
   "freeimage.host",
 ];
 

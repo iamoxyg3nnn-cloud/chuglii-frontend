@@ -13,6 +13,8 @@ interface HlsVideoPlayerProps {
   sourceQualityLabel?: string;
   /** Fired when every candidate failed — parent should fall back. */
   onExhausted?: () => void;
+  /** Per-fragment network source, from the worker's X-Live-Seg / Server-Timing. */
+  onSegment?: (where: "edge" | "origin", ms: number | null) => void;
   /** Page-declared live mode (e.g. the sstp fake-live VOD loops). Combined
    *  with manifest-level live detection: either one turns on live UI. */
   live?: boolean;
@@ -45,6 +47,7 @@ export function HlsVideoPlayer({
   onExhausted,
   live,
   startAt,
+  onSegment,
 }: HlsVideoPlayerProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const hlsRef = useRef<Hls | null>(null);
@@ -54,6 +57,11 @@ export function HlsVideoPlayer({
   const [levels, setLevels] = useState<VideoQualityOption[]>([]);
   const [activeLevel, setActiveLevel] = useState<string>(AUTO);
   const [manifestLive, setManifestLive] = useState(false);
+  // Stable identity for the candidate list: a fresh array with the same
+  // contents (every parent render) must not re-init hls.js.
+  const candidatesKey = candidates.join("\u0000");
+  // Transient "Buffering… / Reconnecting…" pill driven by the stall watchdog.
+  const [statusText, setStatusText] = useState<string | null>(null);
 
   // ── Stall watchdog ────────────────────────────────────────────────────────
   // The upstream segmenter emits some fragments with NO audio track (verified:
@@ -69,7 +77,7 @@ export function HlsVideoPlayer({
   // falling back to the furthest buffered position. hls.js then loads/appends
   // around the new position and playback resumes (silent while the source has
   // no audio — the upstream simply lost it).
-  const stallRef = useRef({ lastTime: 0, lastProgressAt: 0, jumps: 0 });
+  const stallRef = useRef({ lastTime: 0, lastProgressAt: 0, jumps: 0, stage: 0 });
   const watchdogRef = useRef<number | null>(null);
 
   const destroyHls = useCallback(() => {
@@ -110,6 +118,11 @@ export function HlsVideoPlayer({
     };
 
     const loadCandidate = (idx: number, resumeAt: number) => {
+      if (watchdogRef.current !== null) {
+        window.clearInterval(watchdogRef.current);
+        watchdogRef.current = null;
+      }
+      setStatusText(null);
       destroyHls();
       if (!Hls.isSupported()) {
         // Native HLS (Safari/iOS): direct src on the video element.
@@ -147,6 +160,35 @@ export function HlsVideoPlayer({
         // Live manifests report duration=Infinity instead of the sliding
         // window length, so the UI can tell live from VOD.
         liveDurationInfinity: true,
+        // The origin is slow and occasionally times out a single request;
+        // retry with generous timeouts instead of surfacing a fatal error
+        // (which forces the watchdog / candidate failover).
+        manifestLoadingTimeOut: 12_000,
+        manifestLoadingMaxRetry: 4,
+        levelLoadingTimeOut: 12_000,
+        levelLoadingMaxRetry: 4,
+        fragLoadingTimeOut: 20_000,
+        fragLoadingMaxRetry: 8,
+        // Single-rendition live loops don't do ABR; skip the extra bandwidth
+        // probe at startup so the first frame comes sooner.
+        testBandwidth: false,
+        abrEwmaDefaultEstimate: 500_000,
+        // Surface per-fragment edge-vs-origin for the live badge. hls.js uses
+        // the XHR loader by default, so we can read each segment response's
+        // worker headers here.
+        xhrSetup: (xhr) => {
+          xhr.addEventListener("load", () => {
+            try {
+              const seg = xhr.getResponseHeader("x-live-seg");
+              if (!seg) return;
+              const st = xhr.getResponseHeader("server-timing") || "";
+              const m = /dur=([\d.]+)/.exec(st);
+              onSegment?.(seg === "edge-hit" ? "edge" : "origin", m ? Math.round(Number(m[1])) : null);
+            } catch {
+              /* header access can throw; ignore */
+            }
+          });
+        },
       });
       hlsRef.current = hls;
       // Debug handle: lets devtools/console inspect buffer state, levels and
@@ -158,58 +200,124 @@ export function HlsVideoPlayer({
       });
 
       // Stall watchdog — see the comment above stallRef for the full story.
+      // Escalation ladder (cumulative seconds with no playhead progress):
+      //   3.5s  show "Buffering…"                     (harmless)
+      //   14s   force hls.js startLoad(playhead)       (internal deadlock)
+      //   20s   recoverMediaError / swapAudioCodec     (codec/media fault)
+      //   28s   hard reload of the current candidate   (fresh connection)
+      //   40s   next candidate, else parent re-resolve (expired token)
+      // Any real progress resets the whole ladder.
       const stall = stallRef.current;
       stall.lastTime = 0;
       stall.lastProgressAt = Date.now();
       stall.jumps = 0;
-      const watchdog = window.setInterval(() => {
+      stall.stage = 0;
+      const setStatus = (s: string | null) => setStatusText((cur) => (cur === s ? cur : s));
+      const tick = (): void => {
         const v = videoRef.current;
         const h = hlsRef.current;
-        if (!v || !h || v.paused || v.ended) return;
+        if (!v || !h) return;
+        if (v.paused || v.ended) {
+          setStatus(null);
+          return;
+        }
         const now = Date.now();
         if (v.readyState >= 3 && v.currentTime > stall.lastTime + 0.2) {
-          // healthy progress
           stall.lastTime = v.currentTime;
           stall.lastProgressAt = now;
           stall.jumps = 0;
+          stall.stage = 0;
+          setStatus(null);
           return;
         }
-        if (v.readyState >= 3) {
-          // playing but not advancing much yet — give it time
+        const stuckFor = now - stall.lastProgressAt;
+        if (stuckFor < 3500) return;
+
+        if (stuckFor >= 14_000 && stall.stage < 1) {
+          // hls.js sometimes deadlocks in IDLE believing fragments are already
+          // buffered. Force it to (re)load around the playhead.
+          stall.stage = 1;
+          setStatus("Reconnecting…");
+          try {
+            h.startLoad(v.currentTime);
+          } catch {
+            /* ignore */
+          }
           return;
         }
-        if (now - stall.lastProgressAt < 3500) return;
-        // Stalled. Decide whether it's an audio-hole (data exists ahead in
-        // some SourceBuffers) or plain network buffering (no data ahead).
+        if (stuckFor >= 20_000 && stall.stage < 2) {
+          stall.stage = 2;
+          setStatus("Reconnecting…");
+          try {
+            h.recoverMediaError();
+          } catch {
+            try {
+              h.swapAudioCodec();
+            } catch {
+              /* ignore */
+            }
+          }
+          return;
+        }
+        if (stuckFor >= 28_000 && stall.stage < 3) {
+          stall.stage = 3;
+          setStatus("Reconnecting…");
+          window.clearInterval(watchdog);
+          watchdogRef.current = null;
+          loadCandidate(candidateIdxRef.current, v.currentTime || 0);
+          return;
+        }
+        if (stuckFor >= 40_000 && stall.stage >= 3) {
+          stall.stage = 4;
+          window.clearInterval(watchdog);
+          watchdogRef.current = null;
+          if (candidateIdxRef.current + 1 < candidates.length) {
+            candidateIdxRef.current += 1;
+            loadCandidate(candidateIdxRef.current, 0);
+          } else if (!exhaustedRef.current) {
+            // Single source still dead: hand back to the parent so it can
+            // re-resolve a fresh token instead of spinning forever.
+            exhaustedRef.current = true;
+            destroyHls();
+            onExhausted?.();
+          }
+          return;
+        }
+
+        setStatus("Buffering…");
+
+        // Audio-hole recovery: some SourceBuffers have data well ahead but not
+        // all tracks cover the playhead (the upstream emits video-only frags).
+        // Seek to the nearest position covered by ALL tracks.
         const ms = (h as unknown as { bufferController?: { mediaSource?: MediaSource | null } })
           .bufferController?.mediaSource ?? null;
         const sbs: SourceBuffer[] = ms ? Array.from(ms.sourceBuffers) : [];
         if (sbs.length === 0) return;
-        const covers = (sb: SourceBuffer, t: number): boolean => {
+        const covers = (sb: SourceBuffer, at: number): boolean => {
           for (let i = 0; i < sb.buffered.length; i++) {
-            if (sb.buffered.start(i) - 0.05 <= t && t <= sb.buffered.end(i) - 0.05) return true;
+            if (sb.buffered.start(i) - 0.05 <= at && at <= sb.buffered.end(i) - 0.05) return true;
           }
           return false;
         };
-        const maxEnd = Math.max(...sbs.map((sb) => {
-          let e = 0;
-          for (let i = 0; i < sb.buffered.length; i++) e = Math.max(e, sb.buffered.end(i));
-          return e;
-        }));
-        const t = v.currentTime + 0.5;
-        const allCoverAhead = sbs.every((sb) => covers(sb, t));
-        if (allCoverAhead) return; // data ahead everywhere — not a hole; let hls.js work
-        if (maxEnd < v.currentTime + 2) return; // nothing ahead — genuine buffering, wait
-        // Find the nearest position > currentTime covered by ALL SourceBuffers.
+        const maxEnd = Math.max(
+          ...sbs.map((sb) => {
+            let e = 0;
+            for (let i = 0; i < sb.buffered.length; i++) e = Math.max(e, sb.buffered.end(i));
+            return e;
+          }),
+        );
+        const probe = v.currentTime + 0.5;
+        if (sbs.every((sb) => covers(sb, probe))) return;
+        if (maxEnd < v.currentTime + 2) return;
         let target = maxEnd + 0.25;
-        const candidates: number[] = [];
+        const starts: number[] = [];
         for (const sb of sbs) {
           for (let i = 0; i < sb.buffered.length; i++) {
             const s = sb.buffered.start(i);
-            if (s > v.currentTime + 0.5) candidates.push(s);
+            if (s > v.currentTime + 0.5) starts.push(s);
           }
         }
-        for (const c of candidates.sort((a, b) => a - b)) {
+        for (const c of starts.sort((a, b) => a - b)) {
           if (sbs.every((sb) => covers(sb, c))) {
             target = c + 0.1;
             break;
@@ -223,7 +331,8 @@ export function HlsVideoPlayer({
         } catch {
           /* seek before data */
         }
-      }, 1000);
+      };
+      const watchdog = window.setInterval(tick, 1000);
       watchdogRef.current = watchdog;
 
       // Build the quality list from manifest levels. hls.js only knows real
@@ -317,7 +426,15 @@ export function HlsVideoPlayer({
             tryNextCandidate(true);
           }
         } else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          retriesRef.current += 1;
+          if (retriesRef.current > 3) {
+            tryNextCandidate(true);
+            return;
+          }
           try {
+            // First try a media recovery; on a repeat, also swap the audio
+            // codec (the upstream sometimes delivers malformed audio).
+            if (retriesRef.current > 1) hls.swapAudioCodec();
             hls.recoverMediaError();
           } catch {
             tryNextCandidate(true);
@@ -338,7 +455,7 @@ export function HlsVideoPlayer({
       destroyHls();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [candidates]);
+  }, [candidatesKey]);
 
   const handleQualityChange = useCallback((url: string) => {
     const level = parseLevel(url);
@@ -411,6 +528,7 @@ export function HlsVideoPlayer({
       previewCandidates={candidates}
       live={isLive}
       onGoLive={manifestLive ? handleGoLive : undefined}
+      statusText={statusText}
     />
   );
 }

@@ -52,6 +52,11 @@ function qualityRank(label?: string | null): number {
 type QualityFilter = "all" | "hd" | "fhd";
 type QualitySort = "site" | "quality";
 
+/** Only the first-screen cards re-fetch their live frame each tick; the rest
+ *  keep a stable (still real) frame so scrolling a long feed doesn't spawn a
+ *  server ffmpeg per card every 2 minutes. */
+const LIVE_TICK_CARDS = 12;
+
 const QUALITY_FILTERS: Array<{ id: QualityFilter; label: string }> = [
   { id: "all", label: "All" },
   { id: "hd", label: "HD+ (720p)" },
@@ -81,10 +86,15 @@ export function LiveFeed() {
 
   const [qualityFilter, setQualityFilter] = useState<QualityFilter>("all");
   const [sortBy, setSortBy] = useState<QualitySort>("site");
-  // Bumped every 2 minutes so live thumbnails re-fetch their fresh frame.
+  // Bumped every 2 minutes so live thumbnails re-fetch their fresh frame — but
+  // only while the tab is visible, and only for the first-screen cards (see
+  // the `i < LIVE_TICK_CARDS` gate below), so a long feed doesn't fire a
+  // refetch for every card every tick.
   const [thumbTick, setThumbTick] = useState(0);
   useEffect(() => {
-    const t = window.setInterval(() => setThumbTick((n) => n + 1), 120_000);
+    const t = window.setInterval(() => {
+      if (document.visibilityState === "visible") setThumbTick((n) => n + 1);
+    }, 120_000);
     return () => window.clearInterval(t);
   }, []);
 
@@ -217,7 +227,7 @@ export function LiveFeed() {
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
               {isLoading
                 ? Array.from({ length: 8 }).map((_, i) => <LiveCardSkeleton key={i} />)
-                : streams.map((s) => (
+                : streams.map((s, i) => (
                     <Link
                       key={s.id}
                       href={`/live/${s.id}`}
@@ -229,7 +239,7 @@ export function LiveFeed() {
                         <div className="relative aspect-video bg-muted">
                           {s.remux_ready || s.has_frame ? (
                             <img
-                              src={liveThumbSrc(s.id, thumbTick, s.thumbnail_url)}
+                              src={liveThumbSrc(s.id, i < LIVE_TICK_CARDS ? thumbTick : 0, s.thumbnail_url)}
                               alt={s.title_en || s.title}
                               loading="lazy"
                               className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"

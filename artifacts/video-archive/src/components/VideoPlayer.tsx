@@ -57,6 +57,9 @@ interface VideoPlayerProps {
   live?: boolean;
   /** Jump back to the live edge; provided only for true live manifests. */
   onGoLive?: () => void;
+  /** Transient status pill (e.g. "Reconnecting…") shown over the video while
+   *  the engine is auto-recovering a stall. */
+  statusText?: string | null;
 }
 
 // Scale guard: skip all background warming/prefetch for data-saver users
@@ -101,6 +104,7 @@ export function VideoPlayer({
   className = "",
   live = false,
   onGoLive,
+  statusText = null,
 }: VideoPlayerProps) {
   const internalRef = useRef<HTMLVideoElement>(null);
   const videoRef = externalRef || internalRef;
@@ -871,6 +875,15 @@ export function VideoPlayer({
           <div className="inline-flex items-center gap-2 rounded-lg bg-black/70 backdrop-blur-md border border-white/10 px-3 py-1.5 text-[11px] sm:text-xs text-white/90 shadow-lg">
             <SpinnerGap size={13} className="animate-spin text-cyan-400" />
             <span>{stallNotice}</span>
+          </div>
+        </div>
+      )}
+
+      {statusText && (
+        <div className="absolute left-1/2 -translate-x-1/2 bottom-16 z-20 pointer-events-none">
+          <div className="inline-flex items-center gap-2 rounded-lg bg-black/75 backdrop-blur-md border border-amber-400/30 px-3 py-1.5 text-[11px] sm:text-xs text-white/90 shadow-lg">
+            <SpinnerGap size={13} className="animate-spin text-amber-400" />
+            <span>{statusText}</span>
           </div>
         </div>
       )}

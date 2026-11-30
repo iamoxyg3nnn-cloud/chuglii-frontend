@@ -1,6 +1,5 @@
 import { Router, type IRouter } from "express";
-import healthRouter from "./health.js";
-import recordingsRouter from "./recordings.js";
+import healthRouter from "./health.js";import recordingsRouter from "./recordings.js";
 import performersRouter from "./performers.js";
 import tagsRouter from "./tags.js";
 import statsRouter from "./stats.js";
@@ -22,7 +21,12 @@ import stripcashRouter from "./stripcash.js";
 import sitemapRouter from "./sitemap.js";
 import contentRemovalRouter from "./content-removal.js";
 import playerRouter from "./player.js";
-import liveRouter from "./live.js";
+
+// NOTE: the live-stream (`/api/live/*`) + media-proxy API used in production is
+// implemented in `frontend/artifacts/video-archive/public/_worker.js` (Cloudflare
+// Pages Function), NOT here. The server-side remux/live code was removed from
+// this legacy Express monolith to avoid re-optimizing a path that doesn't run.
+// See that worker for the catalogue, resolve, thumbnails and edge media cache.
 
 const router: IRouter = Router();
 router.use(healthRouter);
@@ -48,5 +52,4 @@ router.use(stripcashRouter);
 router.use(sitemapRouter);
 router.use(contentRemovalRouter);
 router.use(playerRouter);
-router.use(liveRouter);
 export default router;

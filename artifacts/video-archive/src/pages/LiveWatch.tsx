@@ -47,6 +47,8 @@ export function LiveWatch() {
   // the upstream feed; when it lands we hot-swap sources at the playhead.
   const [remuxUrl, setRemuxUrl] = useState<string | null>(null);
   const swapTimeRef = useRef<number | undefined>(undefined);
+  // Cloudflare edge cache status of the proxied playlist (Edge vs Origin).
+  const [netInfo, setNetInfo] = useState<{ where: string; ms: number | null } | null>(null);
 
   const { data, isLoading, isError, refetch, isFetching } = useQuery({
     queryKey: ["live-resolve", id],
@@ -57,7 +59,11 @@ export function LiveWatch() {
     // While the remux renders, keep asking — the response flips to
     // status:"ready" with a local URL, and we switch over seamlessly.
     refetchInterval: (query) =>
-      query.state.data?.remux?.status === "ready" || remuxUrl ? false : 10_000,
+      query.state.data?.remux?.status === "ready" ||
+      query.state.data?.remux?.status === "disabled" ||
+      remuxUrl
+        ? false
+        : 20_000,
   });
 
   // Hot-swap to the remuxed stream the moment it lands (remounts the player
@@ -71,6 +77,31 @@ export function LiveWatch() {
       setRetryNonce((n) => n + 1);
     }
   }, [remux?.status, remux?.url, remuxUrl]);
+
+  // One same-origin probe of the proxied playlist → is the edge cache serving
+  // it (fast) or is it still coming from the slow origin? Reads the worker's
+  // Server-Timing + X-Live-Playlist headers. Best-effort and isolated.
+  const probeM3u8 = data?.stream?.m3u8_url;
+  useEffect(() => {
+    if (!probeM3u8) return;
+    let cancelled = false;
+    const t0 = performance.now();
+    fetch(`/api/media?url=${encodeURIComponent(probeM3u8)}`)
+      .then((r) => {
+        if (cancelled) return;
+        const where = r.headers.get("x-live-playlist") || "origin";
+        const dur = /dur=([\d.]+)/.exec(r.headers.get("server-timing") || "");
+        setNetInfo({
+          where: where === "edge-hit" ? "edge" : "origin",
+          ms: dur ? Math.round(Number(dur[1])) : Math.round(performance.now() - t0),
+        });
+        r.body?.cancel?.();
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [probeM3u8]);
 
   if (!id) return <Layout><div className="min-h-screen bg-background" /></Layout>;
   if (isLoading) return <Layout><SkeletonDetailPage /></Layout>;
@@ -115,12 +146,27 @@ export function LiveWatch() {
                 <ArrowLeft size={15} /> Back to Watch Live
               </span>
             </Link>
-            {stream?.live ? (
-              <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 border border-red-500/40">
-                <WifiHigh size={11} weight="bold" />
-                Live
-              </span>
-            ) : null}
+            <div className="flex items-center gap-2">
+              {netInfo ? (
+                <span
+                  title="Cloudflare edge cache status of the playlist (Server-Timing)"
+                  className={`inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded border ${
+                    netInfo.where === "edge"
+                      ? "bg-emerald-500/15 text-emerald-400 border-emerald-500/40"
+                      : "bg-amber-500/15 text-amber-400 border-amber-500/40"
+                  }`}
+                >
+                  {netInfo.where === "edge" ? "Edge" : "Origin"}
+                  {netInfo.ms != null ? ` · ${netInfo.ms}ms` : ""}
+                </span>
+              ) : null}
+              {stream?.live ? (
+                <span className="inline-flex items-center gap-1 text-[10px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 border border-red-500/40">
+                  <WifiHigh size={11} weight="bold" />
+                  Live
+                </span>
+              ) : null}
+            </div>
           </div>
 
           {isError || !stream ? (
@@ -149,6 +195,7 @@ export function LiveWatch() {
                 autoPlay
                 live={stream.live}
                 onExhausted={() => void handleExhausted()}
+                onSegment={(where, ms) => setNetInfo({ where, ms })}
               />
             </div>
           ) : null}
