@@ -62,10 +62,17 @@ describe("deployed worker: media proxy", () => {
     const block = mediaLines().join("\n");
     expect(block).toContain("application/vnd.apple.mpegurl");
     expect(block).toContain("/api/media?url=");
+    // The URI rewrite lives in the shared `rewritePlaylistToProxy` helper that
+    // the handler calls; assert its body rather than requiring it to be inlined
+    // inside the media handler (a refactor moved it out and broke this test).
+    expect(block).toContain("rewritePlaylistToProxy(");
+    const helperStart = worker.indexOf("function rewritePlaylistToProxy");
+    expect(helperStart, "worker must define rewritePlaylistToProxy").toBeGreaterThan(-1);
+    const helper = worker.slice(helperStart, helperStart + 2000);
     // Relative variant/segment URIs must resolve against the playlist URL.
-    expect(block).toContain("new URL(uri, playlistBase)");
+    expect(helper).toContain("new URL(uri, playlistBase)");
     // URI="..." attributes (EXT-X-KEY / EXT-X-MAP) must be rewritten too.
-    expect(block).toContain('URI="([^"]+)"');
+    expect(helper).toContain('URI="([^"]+)"');
   });
 
   it("forwards Range and preserves 206 for video bytes", () => {

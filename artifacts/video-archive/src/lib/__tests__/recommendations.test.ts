@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { rankRelatedVideos, type RecommendationCandidate } from "../recommendations";
 
 const v = (o: Partial<RecommendationCandidate> & { id: string }): RecommendationCandidate => ({
+  id: o.id,
   title: o.title ?? `video ${o.id}`,
   source_site: o.source_site ?? null,
   tags: o.tags ?? [],
