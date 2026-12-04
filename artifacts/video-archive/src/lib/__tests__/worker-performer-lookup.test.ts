@@ -150,6 +150,72 @@ describe("edge /api/performers/lookup", () => {
     expect(body.platform_check_failed).toBe(true);
   });
 
+  it("falls back to the affiliate feed when the room APIs are blocked", async () => {
+    installFetch({
+      "/rest/v1/linked_recordings": () => jsonResponse([]),
+      "/api/chatvideocontext/": () => htmlResponse(403),
+      "/api/biocontext/": () => htmlResponse(403),
+      "/get_edge_hls_url_ajax/": () => htmlResponse(403),
+      "affiliates/api/onlinerooms": () =>
+        jsonResponse([
+          {
+            username: "realperformer",
+            display_name: "Real Performer",
+            current_show: "public",
+            room_subject: "hello there",
+            num_users: 17,
+            num_followers: 4321,
+            image_url: "https://thumb.live.mmcdn.com/ri/realperformer.jpg",
+          },
+        ]),
+    });
+
+    const { body } = await lookup("platform=chaturbate&username=realperformer");
+
+    expect(body.exists).toBe(true);
+    expect(body.is_online).toBe(true);
+    expect(body.display_name).toBe("Real Performer");
+    expect(body.room_title).toBe("hello there");
+    expect(body.viewer_count).toBe(17);
+    expect(body.follower_count).toBe(4321);
+    expect(body.platform_check_failed).toBeUndefined();
+  });
+
+  it("stays unverified when the affiliate feed does not list the room", async () => {
+    // Absence from the online feed only means "not live right now" — it must
+    // never be turned into "Performer not found".
+    installFetch({
+      "/rest/v1/linked_recordings": () => jsonResponse([]),
+      "/api/chatvideocontext/": () => htmlResponse(403),
+      "/api/biocontext/": () => htmlResponse(403),
+      "/get_edge_hls_url_ajax/": () => htmlResponse(403),
+      "affiliates/api/onlinerooms": () =>
+        jsonResponse([{ username: "someone_else", current_show: "public" }]),
+    });
+
+    const { body } = await lookup("platform=chaturbate&username=offline_performer");
+
+    expect(body.exists).toBe(false);
+    expect(body.platform_check_failed).toBe(true);
+  });
+
+  it("still reports not-found from an explicit ajax negative without the feed", async () => {
+    const calls = installFetch({
+      "/rest/v1/linked_recordings": () => jsonResponse([]),
+      "/api/chatvideocontext/": () => htmlResponse(404),
+      "/api/biocontext/": () => htmlResponse(404),
+      "/get_edge_hls_url_ajax/": () => jsonResponse({ success: false, room_status: "offline" }),
+      "affiliates/api/onlinerooms": () => jsonResponse([]),
+    });
+
+    const { body } = await lookup("platform=chaturbate&username=ghost2");
+
+    expect(body.exists).toBe(false);
+    expect(body.platform_check_failed).toBeUndefined();
+    // A conclusive answer means the (heavy) feed is never requested.
+    expect(calls.some((c) => c.includes("affiliates/api/onlinerooms"))).toBe(false);
+  });
+
   it("validates the platform and username", async () => {
     expect((await lookup("username=someone")).status).toBe(400);
     expect((await lookup("platform=onlyfans&username=someone")).status).toBe(400);

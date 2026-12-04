@@ -3190,6 +3190,107 @@ async function checkChaturbateEdge(username, diag) {
   }
 }
 
+// The affiliates "users online" feed lists every live room (a few MB of
+// JSON). Chaturbate's room APIs 403 datacenter/Cloudflare egress, but this
+// affiliate endpoint is meant for server-side affiliate sites and answers
+// 200. It only ever proves a POSITIVE: a room missing from the list may simply
+// be offline, so absence must stay "unknown", never "not found".
+// The feed is streamed and scanned rather than parsed: holding ~12 MB of JSON
+// in a worker would blow the CPU budget.
+async function findChaturbateOnlineRoom(username, wm, diag) {
+  const feedUrl =
+    `${CB_HOST}/affiliates/api/onlinerooms/?format=json&wm=${encodeURIComponent(wm || "LKGEE")}`;
+  const note = (value) => { if (diag) diag.push({ probe: "affiliate-onlinerooms", ...value }); };
+  let reader = null;
+  try {
+    const res = await fetch(feedUrl, {
+      headers: {
+        "User-Agent": PLATFORM_BROWSER_UA,
+        "Accept": "application/json",
+        "Accept-Language": "en-US,en;q=0.9",
+        Referer: `${CB_HOST}/`,
+      },
+      signal: AbortSignal.timeout(8000),
+    });
+    note({ status: res.status });
+    if (!res.ok || !res.body) return null;
+
+    reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    const needles = [`"username":"${username}"`, `"slug":"${username}"`];
+    const startedAt = Date.now();
+    let buf = "";
+    let bytes = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      buf += decoder.decode(value, { stream: true });
+
+      // The feed is many megabytes. A miss must not hold the wizard for long:
+      // give up and report "unknown" (manual review) instead.
+      if (Date.now() - startedAt > 6000) {
+        try { await reader.cancel(); } catch (_) { /* ignore */ }
+        note({ found: false, timed_out: true, bytes_scanned: bytes });
+        return { found: false, room: null };
+      }
+
+      let idx = -1;
+      for (const needle of needles) {
+        const at = buf.indexOf(needle);
+        if (at >= 0 && (idx < 0 || at < idx)) idx = at;
+      }
+      if (idx >= 0) {
+        // Pull just enough of the following bytes to close this room object.
+        while (buf.length - idx < 1800) {
+          const more = await reader.read();
+          if (more.done) break;
+          buf += decoder.decode(more.value, { stream: true });
+        }
+        try { await reader.cancel(); } catch (_) { /* already finished */ }
+        note({ found: true, bytes_scanned: bytes });
+        return {
+          found: true,
+          room: parseAffiliateRoom(buf.slice(Math.max(0, idx - 400), idx + 1800), username),
+        };
+      }
+      // Keep a tail so a needle split across two chunks is still found.
+      if (buf.length > 8192) buf = buf.slice(-4096);
+    }
+
+    note({ found: false, bytes_scanned: bytes });
+    return { found: false, room: null };
+  } catch (err) {
+    note({ error: String(err).slice(0, 120) });
+    try { if (reader) await reader.cancel(); } catch (_) { /* ignore */ }
+    return null;
+  }
+}
+
+function parseAffiliateRoom(window, username) {
+  const str = (key) => {
+    const m = window.match(new RegExp(`"${key}":"((?:[^"\\\\]|\\\\.)*)"`));
+    if (!m) return undefined;
+    try { return JSON.parse(`"${m[1]}"`); } catch (_) { return undefined; }
+  };
+  const num = (key) => {
+    const m = window.match(new RegExp(`"${key}":(\\d+)`));
+    return m ? Number(m[1]) : undefined;
+  };
+  const show = String(str("current_show") || "").toLowerCase();
+  return {
+    exists: true,
+    is_online: ["public", "private", "group", "away"].includes(show),
+    display_name: str("display_name") || username,
+    avatar_url: str("image_url") || `https://thumb.live.mmcdn.com/ri/${username}.jpg`,
+    room_title: str("room_subject"),
+    viewer_count: num("num_users"),
+    follower_count: num("num_followers"),
+    room_status: show || undefined,
+  };
+}
+
 async function checkStripchatEdge(username, diag) {
   const note = (probe, value) => { if (diag) diag.push({ probe, ...value }); };
   try {
@@ -6458,9 +6559,18 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
     //    statuses so a blocked/challenged platform can be diagnosed from the
     //    outside instead of guessed at.
     const diag = url.searchParams.get("diag") === "1" ? [] : null;
-    const platformResult = platform === "chaturbate"
+    let platformResult = platform === "chaturbate"
       ? await checkChaturbateEdge(username, diag)
       : await checkStripchatEdge(username, diag);
+
+    // Chaturbate blocks Cloudflare egress on its room APIs (403), so for CB
+    // fall back to the affiliate online-rooms feed, which does answer. It can
+    // only confirm a live room; a miss stays "could not verify".
+    if (platform === "chaturbate" && !platformResult) {
+      const affiliateWm = env.CHATURBATE_AFFILIATE_CODE || env.AFFILIATE_WM || "LKGEE";
+      const listed = await findChaturbateOnlineRoom(username, affiliateWm, diag);
+      if (listed && listed.found && listed.room) platformResult = listed.room;
+    }
     if (diag && diag.length > 0) result.diag = diag;
 
     if (!platformResult) {
