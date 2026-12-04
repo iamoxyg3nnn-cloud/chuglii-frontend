@@ -64,3 +64,8 @@ artifacts/video-archive/json
 artifacts/video-archive/dist/
 
 .env*
+
+# Local typecheck / build scratch output
+tsc-*.txt
+artifacts/tsc-out.txt
+build-spa.log
