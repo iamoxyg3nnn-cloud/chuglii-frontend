@@ -3074,8 +3074,9 @@ const PERFORMER_RESERVED_SEGMENTS = new Set(["lookup"]);
 
 // Returns null when the platform could not be asked (blocked / challenged /
 // timed out) — callers must treat that as "unknown", never as "not found".
-async function checkChaturbateEdge(username) {
+async function checkChaturbateEdge(username, diag) {
   const slug = encodeURIComponent(username);
+  const note = (probe, value) => { if (diag) diag.push({ probe, ...value }); };
   try {
     const headers = {
       "User-Agent": PLATFORM_BROWSER_UA,
@@ -3091,6 +3092,12 @@ async function checkChaturbateEdge(username) {
       }),
       fetch(`${CB_HOST}/api/biocontext/${slug}/`, { headers, signal: AbortSignal.timeout(6000) }),
     ]);
+    note("chatvideocontext", chatVideoRes.status === "fulfilled"
+      ? { status: chatVideoRes.value.status }
+      : { error: String(chatVideoRes.reason).slice(0, 200) });
+    note("biocontext", bioRes.status === "fulfilled"
+      ? { status: bioRes.value.status }
+      : { error: String(bioRes.reason).slice(0, 200) });
 
     let cData = null;
     let bData = null;
@@ -3161,6 +3168,7 @@ async function checkChaturbateEdge(username) {
       if (ajaxRes.ok) {
         const data = await ajaxRes.json();
         const roomStatus = String(data?.room_status ?? "").toLowerCase().trim();
+        note("get_edge_hls_url_ajax", { status: ajaxRes.status, success: data?.success, room_status: roomStatus });
         const exists = data?.success === true ||
           (KNOWN_CB_STATUSES.has(roomStatus) && roomStatus !== "offline");
         if (!exists) return { exists: false };
@@ -3172,20 +3180,24 @@ async function checkChaturbateEdge(username) {
           room_status: roomStatus,
         };
       }
-    } catch (_) { /* fall through to inconclusive */ }
+      note("get_edge_hls_url_ajax", { status: ajaxRes.status });
+    } catch (err) { note("get_edge_hls_url_ajax", { error: String(err).slice(0, 200) }); }
 
     return null;
-  } catch (_) {
+  } catch (err) {
+    note("checkChaturbateEdge", { error: String(err).slice(0, 200) });
     return null;
   }
 }
 
-async function checkStripchatEdge(username) {
+async function checkStripchatEdge(username, diag) {
+  const note = (probe, value) => { if (diag) diag.push({ probe, ...value }); };
   try {
     const idRes = await fetch(
       `https://hu.stripchat.com/api/front/users/user-ids/${encodeURIComponent(username)}`,
       { headers: { "User-Agent": PLATFORM_BROWSER_UA, Accept: "application/json" } },
     );
+    note("stripchat-user-id", { status: idRes.status });
     if (idRes.status === 404) return { exists: false };
     if (!idRes.ok) return null;
 
@@ -3220,7 +3232,8 @@ async function checkStripchatEdge(username) {
     } catch (_) { /* keep the id lookup answer */ }
 
     return { exists: true };
-  } catch (_) {
+  } catch (err) {
+    note("checkStripchatEdge", { error: String(err).slice(0, 200) });
     return null;
   }
 }
@@ -6441,10 +6454,14 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
       }
     } catch (_) { /* non-critical: fall back to the platform answer */ }
 
-    // 2. Platform existence check.
+    // 2. Platform existence check. `&diag=1` returns the upstream probe
+    //    statuses so a blocked/challenged platform can be diagnosed from the
+    //    outside instead of guessed at.
+    const diag = url.searchParams.get("diag") === "1" ? [] : null;
     const platformResult = platform === "chaturbate"
-      ? await checkChaturbateEdge(username)
-      : await checkStripchatEdge(username);
+      ? await checkChaturbateEdge(username, diag)
+      : await checkStripchatEdge(username, diag);
+    if (diag && diag.length > 0) result.diag = diag;
 
     if (!platformResult) {
       // Inconclusive. Report the failed check instead of "not found" so the
