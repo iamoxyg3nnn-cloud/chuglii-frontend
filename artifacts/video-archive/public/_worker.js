@@ -3052,6 +3052,179 @@ function rewritePlaylistToProxy(playlist, playlistBase) {
     .join("\n");
 }
 
+// ─── Performer existence check (edge) ───────────────────────────────
+// The request wizard asks whether a username really exists on the platform
+// before letting the user submit. Production traffic only ever reaches this
+// worker, so the check has to run here; the Express server has an equivalent
+// implementation (artifacts/api-server/src/routes/performers.ts).
+//
+// Chaturbate is reached as cb.xxx: the chaturbate.com hostname is unreachable
+// from datacenter IPs. Their JSON APIs 404 for blocked IPs as well as for
+// unknown rooms, so a 404 proves nothing — only the get_edge_hls_url_ajax
+// answer may declare a room missing.
+const CB_HOST = "https://www.cb.xxx";
+const CB_BOT_UA = "Googlebot/2.1 (+http://www.google.com/bot.html)";
+const PLATFORM_BROWSER_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+const KNOWN_CB_STATUSES = new Set([
+  "public", "private", "group_show", "away", "offline", "password protected",
+]);
+// Literal path segments that must never be read as a performer username.
+const PERFORMER_RESERVED_SEGMENTS = new Set(["lookup"]);
+
+// Returns null when the platform could not be asked (blocked / challenged /
+// timed out) — callers must treat that as "unknown", never as "not found".
+async function checkChaturbateEdge(username) {
+  const slug = encodeURIComponent(username);
+  try {
+    const headers = {
+      "User-Agent": PLATFORM_BROWSER_UA,
+      "Accept": "application/json, text/plain, */*",
+      "Accept-Language": "en-US,en;q=0.9",
+      Referer: `${CB_HOST}/${slug}/`,
+    };
+
+    const [chatVideoRes, bioRes] = await Promise.allSettled([
+      fetch(`${CB_HOST}/api/chatvideocontext/${slug}/`, {
+        headers,
+        signal: AbortSignal.timeout(6000),
+      }),
+      fetch(`${CB_HOST}/api/biocontext/${slug}/`, { headers, signal: AbortSignal.timeout(6000) }),
+    ]);
+
+    let cData = null;
+    let bData = null;
+
+    if (chatVideoRes.status === "fulfilled") {
+      const resp = chatVideoRes.value;
+      if (resp.status === 403) {
+        // Geoblocked or gender-restricted performer: the room exists.
+        try {
+          const errBody = await resp.json();
+          if (errBody && (errBody.code === "access-denied" || errBody.ts_context?.roomName)) {
+            return {
+              exists: true,
+              is_online: false,
+              display_name: username,
+              avatar_url: `https://thumb.live.mmcdn.com/ri/${slug}.jpg`,
+            };
+          }
+        } catch (_) { /* not a JSON error body */ }
+      }
+      if (resp.ok) {
+        // A 200 with an HTML body is a Cloudflare/Turnstile interstitial, not
+        // an answer: leave cData null and fall through to the ajax probe.
+        try { cData = await resp.json(); } catch (_) { /* interstitial */ }
+      }
+    }
+
+    if (bioRes.status === "fulfilled" && bioRes.value.ok) {
+      try { bData = await bioRes.value.json(); } catch (_) { /* ignore */ }
+    }
+
+    if (cData) {
+      const roomStatus = String(cData.room_status ?? "").toLowerCase().trim();
+      const isOnline = ["public", "private", "group_show", "away"].includes(roomStatus);
+      return {
+        exists: true,
+        is_online: isOnline,
+        display_name: String(bData?.real_name ?? "").trim() || cData.broadcaster_username || username,
+        avatar_url:
+          (typeof cData.summary_card_image === "string" && cData.summary_card_image.trim()) ||
+          bData?.photo_sets?.[0]?.cover_url ||
+          `https://thumb.live.mmcdn.com/ri/${slug}.jpg`,
+        room_title: String(cData.room_title ?? "").trim() || undefined,
+        viewer_count: isOnline && typeof cData.num_viewers === "number" ? cData.num_viewers : undefined,
+        follower_count: typeof bData?.follower_count === "number" ? bData.follower_count : undefined,
+        last_seen: bData?.time_since_last_broadcast || undefined,
+        room_status: roomStatus,
+      };
+    }
+
+    // Existence probe (the endpoint yt-dlp uses). `success` reports whether the
+    // ROOM EXISTS regardless of live state; `success:false` + "offline" is how
+    // cb.xxx says the room is unknown, while any other known status proves it
+    // exists (private rooms cannot be streamed but do exist).
+    try {
+      const ajaxRes = await fetch(`${CB_HOST}/get_edge_hls_url_ajax/`, {
+        method: "POST",
+        headers: {
+          "User-Agent": CB_BOT_UA,
+          "X-Requested-With": "XMLHttpRequest",
+          Accept: "application/json",
+          "Content-Type": "application/x-www-form-urlencoded",
+          Referer: `${CB_HOST}/${slug}/`,
+        },
+        body: `room_slug=${slug}`,
+        signal: AbortSignal.timeout(5000),
+      });
+      if (ajaxRes.ok) {
+        const data = await ajaxRes.json();
+        const roomStatus = String(data?.room_status ?? "").toLowerCase().trim();
+        const exists = data?.success === true ||
+          (KNOWN_CB_STATUSES.has(roomStatus) && roomStatus !== "offline");
+        if (!exists) return { exists: false };
+        return {
+          exists: true,
+          is_online: ["public", "group_show", "private"].includes(roomStatus),
+          display_name: username,
+          avatar_url: `https://thumb.live.mmcdn.com/ri/${slug}.jpg`,
+          room_status: roomStatus,
+        };
+      }
+    } catch (_) { /* fall through to inconclusive */ }
+
+    return null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function checkStripchatEdge(username) {
+  try {
+    const idRes = await fetch(
+      `https://hu.stripchat.com/api/front/users/user-ids/${encodeURIComponent(username)}`,
+      { headers: { "User-Agent": PLATFORM_BROWSER_UA, Accept: "application/json" } },
+    );
+    if (idRes.status === 404) return { exists: false };
+    if (!idRes.ok) return null;
+
+    const idData = await idRes.json();
+    const modelId = idData?.id;
+    if (!modelId) return null;
+
+    try {
+      const camRes = await fetch(
+        `https://stripchat.com/api/front/v2/models/${modelId}/cam?uniq=${Math.random().toString(36).slice(2, 18)}`,
+        {
+          headers: {
+            "User-Agent": PLATFORM_BROWSER_UA,
+            Accept: "application/json, text/plain, */*",
+            "X-Requested-With": "XMLHttpRequest",
+            Origin: "https://stripchat.com",
+            Referer: "https://stripchat.com/",
+          },
+        },
+      );
+      if (camRes.ok) {
+        const camData = await camRes.json();
+        if (camData?.error?.code === "NOT_FOUND") return { exists: false };
+        const model = camData?.user?.user;
+        return {
+          exists: true,
+          is_online: !!(model?.isOnline || model?.isLive),
+          display_name: model?.username || username,
+          avatar_url: model?.previewUrlThumbBig || undefined,
+        };
+      }
+    } catch (_) { /* keep the id lookup answer */ }
+
+    return { exists: true };
+  } catch (_) {
+    return null;
+  }
+}
+
 async function handleApi(request, env, url, ctx) {
   const supabaseUrl = env.SUPABASE_URL || "https://supabase.chuglii.in";
   const supabaseKey = env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_ANON_KEY || "eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJyb2xlIjogImFub24iLCAiaXNzIjogInN1cGFiYXNlIiwgImlhdCI6IDE3MDAwMDAwMDAsICJleHAiOiAyMDE1MzYwMDAwfQ.NSqjip-vQHwHjATurt4ensfmKBHa4Pt5m_dLP909lV8";
@@ -6220,6 +6393,90 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
     });
   }
 
+  // GET /api/performers/lookup?platform=...&username=...
+  // MUST stay above /api/performers/:username — that pattern matches the
+  // literal segment "lookup", and answering it with a profile payload (which
+  // has no `exists` field) is what showed "Performer not found" for every
+  // Chaturbate username the user tried.
+  if (path === "/api/performers/lookup") {
+    const platform = (url.searchParams.get("platform") || "").toLowerCase().trim();
+    const username = (url.searchParams.get("username") || "").toLowerCase().trim();
+
+    if (!platform || !username) {
+      return errorResponse("platform and username are required", 400);
+    }
+    if (!REQUEST_PLATFORMS.has(platform)) {
+      return errorResponse('platform must be "chaturbate" or "stripchat"', 400);
+    }
+    if (!REQUEST_USERNAME_RE.test(username)) {
+      return errorResponse(
+        "username must be between 1 and 100 characters containing only letters, numbers, underscores, periods, or hyphens",
+        400,
+      );
+    }
+
+    const profileUrl = platform === "chaturbate"
+      ? `${CB_HOST}/${username}/`
+      : `https://stripchat.com/${username}`;
+    const result = { exists: false, platform, username, profile_url: profileUrl, in_archive: false };
+
+    // 1. Local archive: a performer with recordings exists whatever the
+    //    platform says, and this gives the card a thumbnail to show.
+    try {
+      const archiveRes = await fetch(
+        `${supabaseUrl}/rest/v1/linked_recordings?select=thumbnail_url,sprite_url,preview_url,timestamp` +
+          `&username=eq.${encodeURIComponent(username)}` +
+          `&order=timestamp.desc.nullslast,id.desc&limit=50`,
+        { headers: postgrestHeaders },
+      );
+      if (archiveRes.ok) {
+        const rows = (await archiveRes.json()) || [];
+        if (rows.length > 0) {
+          result.in_archive = true;
+          result.archive_recording_count = rows.length;
+          result.archive_last_recording = rows[0].timestamp || null;
+          result.archive_thumbnail =
+            rows[0].thumbnail_url || rows[0].sprite_url || rows[0].preview_url || null;
+        }
+      }
+    } catch (_) { /* non-critical: fall back to the platform answer */ }
+
+    // 2. Platform existence check.
+    const platformResult = platform === "chaturbate"
+      ? await checkChaturbateEdge(username)
+      : await checkStripchatEdge(username);
+
+    if (!platformResult) {
+      // Inconclusive. Report the failed check instead of "not found" so the
+      // UI offers manual review rather than blocking a real performer.
+      result.platform_check_failed = true;
+      result.exists = !!result.in_archive;
+      return jsonResponse(result, 200, { "Cache-Control": "private, no-store" });
+    }
+
+    result.exists = platformResult.exists;
+    if (platformResult.exists) {
+      if (platformResult.is_online !== undefined) result.is_online = platformResult.is_online;
+      if (platformResult.display_name) result.display_name = platformResult.display_name;
+      if (platformResult.avatar_url) result.avatar_url = platformResult.avatar_url;
+      if (platformResult.room_title) result.room_title = platformResult.room_title;
+      if (platformResult.viewer_count !== undefined) result.viewer_count = platformResult.viewer_count;
+      if (platformResult.follower_count !== undefined) result.follower_count = platformResult.follower_count;
+      if (platformResult.last_seen) result.last_seen = platformResult.last_seen;
+    } else if (result.in_archive) {
+      result.exists = true;
+      result.platform_check_failed = true;
+    }
+
+    return jsonResponse(result, 200, {
+      // Short cache: repeated keystrokes for the same name share one upstream
+      // call, but a "not found" answer must not stick around for long.
+      "Cache-Control": result.exists
+        ? "public, s-maxage=60, stale-while-revalidate=120"
+        : "private, no-store",
+    });
+  }
+
   // GET /api/performers
   if (path === "/api/performers") {
     const page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10));
@@ -6268,7 +6525,7 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
 
   // GET /api/performers/:username
   const performerMatch = path.match(/^\/api\/performers\/([a-zA-Z0-9_.-]+)$/);
-  if (performerMatch) {
+  if (performerMatch && !PERFORMER_RESERVED_SEGMENTS.has(performerMatch[1].toLowerCase())) {
     const username = performerMatch[1];
     const [chanRes, recRes, similar, siteMap] = await Promise.all([
       fetch(`${supabaseUrl}/rest/v1/channels?username=eq.${encodeURIComponent(username)}&select=*`, { headers: postgrestHeaders }),

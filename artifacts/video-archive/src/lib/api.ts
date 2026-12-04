@@ -331,9 +331,19 @@ export interface PerformerLookupResult {
 export function usePerformerLookup(platform: string, username: string) {
   return useQuery({
     queryKey: ["performer-lookup", platform, username],
-    queryFn: () => {
+    queryFn: async () => {
       const params = new URLSearchParams({ platform, username });
-      return fetchApi<PerformerLookupResult>(`/api/performers/lookup?${params}`);
+      const data = await fetchApi<PerformerLookupResult>(`/api/performers/lookup?${params}`);
+      // Fail open. A response without a boolean `exists` means some other
+      // handler answered this URL (the edge worker used to serve the generic
+      // /performers/:username profile payload here, which has no `exists` and
+      // made every Chaturbate username render "Performer not found"). Treat it
+      // as "could not verify" so the wizard offers manual review instead of
+      // refusing a performer who really exists.
+      if (typeof data?.exists !== "boolean") {
+        return { ...data, exists: false, platform_check_failed: true } as PerformerLookupResult;
+      }
+      return data;
     },
     enabled: !!platform && username.length >= 2,
     // Short staleTime so re-checking a performer re-fetches from server.
