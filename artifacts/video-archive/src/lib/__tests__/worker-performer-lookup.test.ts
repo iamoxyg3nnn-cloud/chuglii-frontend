@@ -216,6 +216,68 @@ describe("edge /api/performers/lookup", () => {
     expect(calls.some((c) => c.includes("affiliates/api/onlinerooms"))).toBe(false);
   });
 
+  it("asks the Supabase edge function when the feed does not list the room", async () => {
+    // Offline rooms are absent from the affiliate feed; the edge function runs
+    // outside Cloudflare and can confirm them.
+    installFetch({
+      "/rest/v1/linked_recordings": () => jsonResponse([]),
+      "/api/chatvideocontext/": () => htmlResponse(403),
+      "/api/biocontext/": () => htmlResponse(403),
+      "/get_edge_hls_url_ajax/": () => htmlResponse(403),
+      "affiliates/api/onlinerooms": () => jsonResponse([{ username: "someone_else" }]),
+      "/functions/v1/performer-lookup": () =>
+        jsonResponse({
+          exists: true,
+          is_online: false,
+          display_name: "Offline Star",
+          avatar_url: "https://thumb.live.mmcdn.com/ri/offline_star.jpg",
+          follower_count: 900,
+          platform: "chaturbate",
+          username: "offline_star",
+        }),
+    });
+
+    const { body } = await lookup("platform=chaturbate&username=offline_star");
+
+    expect(body.exists).toBe(true);
+    expect(body.is_online).toBe(false);
+    expect(body.display_name).toBe("Offline Star");
+    expect(body.follower_count).toBe(900);
+    expect(body.platform_check_failed).toBeUndefined();
+  });
+
+  it("reports not-found when the edge function positively says the room is gone", async () => {
+    installFetch({
+      "/rest/v1/linked_recordings": () => jsonResponse([]),
+      "/api/chatvideocontext/": () => htmlResponse(403),
+      "/api/biocontext/": () => htmlResponse(403),
+      "/get_edge_hls_url_ajax/": () => htmlResponse(403),
+      "affiliates/api/onlinerooms": () => jsonResponse([]),
+      "/functions/v1/performer-lookup": () => jsonResponse({ exists: false, platform: "chaturbate" }),
+    });
+
+    const { body } = await lookup("platform=chaturbate&username=gone");
+
+    expect(body.exists).toBe(false);
+    expect(body.platform_check_failed).toBeUndefined();
+  });
+
+  it("stays unverified when the edge function is inconclusive or down", async () => {
+    installFetch({
+      "/rest/v1/linked_recordings": () => jsonResponse([]),
+      "/api/chatvideocontext/": () => htmlResponse(403),
+      "/api/biocontext/": () => htmlResponse(403),
+      "/get_edge_hls_url_ajax/": () => htmlResponse(403),
+      "affiliates/api/onlinerooms": () => jsonResponse([]),
+      "/functions/v1/performer-lookup": () => jsonResponse({ unknown: true, reason: "cb 403" }),
+    });
+
+    const { body } = await lookup("platform=chaturbate&username=mystery");
+
+    expect(body.exists).toBe(false);
+    expect(body.platform_check_failed).toBe(true);
+  });
+
   it("validates the platform and username", async () => {
     expect((await lookup("username=someone")).status).toBe(400);
     expect((await lookup("platform=onlyfans&username=someone")).status).toBe(400);

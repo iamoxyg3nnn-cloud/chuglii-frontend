@@ -3291,6 +3291,47 @@ function parseAffiliateRoom(window, username) {
   };
 }
 
+// Last resort for Chaturbate: ask the self-hosted Supabase edge function
+// (/functions/v1/performer-lookup), which runs outside Cloudflare and can
+// therefore talk to cb.xxx. The affiliate feed above only knows LIVE rooms;
+// this answers for rooms that exist but are offline.
+async function checkChaturbateViaFunction(supabaseUrl, supabaseKey, username, diag) {
+  const note = (value) => { if (diag) diag.push({ probe: "performer-lookup-function", ...value }); };
+  try {
+    const res = await fetch(`${supabaseUrl}/functions/v1/performer-lookup`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        apikey: supabaseKey,
+        Authorization: `Bearer ${supabaseKey}`,
+      },
+      body: JSON.stringify({ platform: "chaturbate", username }),
+      signal: AbortSignal.timeout(9000),
+    });
+    note({ status: res.status });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data?.unknown) {
+      note({ unknown: true, reason: String(data.reason ?? "").slice(0, 120) });
+      return null;
+    }
+    if (typeof data?.exists !== "boolean") return null;
+    return {
+      exists: data.exists,
+      is_online: data.is_online,
+      display_name: data.display_name,
+      avatar_url: data.avatar_url,
+      room_title: data.room_title,
+      viewer_count: data.viewer_count,
+      follower_count: data.follower_count,
+      room_status: data.room_status,
+    };
+  } catch (err) {
+    note({ error: String(err).slice(0, 120) });
+    return null;
+  }
+}
+
 async function checkStripchatEdge(username, diag) {
   const note = (probe, value) => { if (diag) diag.push({ probe, ...value }); };
   try {
@@ -6564,12 +6605,15 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
       : await checkStripchatEdge(username, diag);
 
     // Chaturbate blocks Cloudflare egress on its room APIs (403), so for CB
-    // fall back to the affiliate online-rooms feed, which does answer. It can
-    // only confirm a live room; a miss stays "could not verify".
+    // fall back to the affiliate online-rooms feed (live rooms only), then to
+    // the Supabase edge function for rooms that exist but are offline.
     if (platform === "chaturbate" && !platformResult) {
       const affiliateWm = env.CHATURBATE_AFFILIATE_CODE || env.AFFILIATE_WM || "LKGEE";
       const listed = await findChaturbateOnlineRoom(username, affiliateWm, diag);
       if (listed && listed.found && listed.room) platformResult = listed.room;
+    }
+    if (platform === "chaturbate" && !platformResult) {
+      platformResult = await checkChaturbateViaFunction(supabaseUrl, supabaseKey, username, diag);
     }
     if (diag && diag.length > 0) result.diag = diag;
 
