@@ -5,6 +5,7 @@ import { cache } from "../middleware/cache.js";
 import { logger } from "../lib/logger.js";
 import { resolveGenderBucket } from "../lib/genders.js";
 import { enrichWithSite } from "../lib/site-resolver.js";
+import { escapeLikePattern } from "../lib/sql-like.js";
 
 const COOKIES = process.env.COOKIES ?? "";
 const CB_AFFILIATE = process.env.CHATURBATE_AFFILIATE_CODE || process.env.AFFILIATE_WM || "";
@@ -48,23 +49,28 @@ function formatTimeAgo(isoString: string): string {
 
 const KNOWN_CB_STATUSES = new Set(["public", "private", "group_show", "away", "offline", "password protected"]);
 
-async function checkChaturbateApi(
+// Chaturbate is reached as cb.xxx (the chaturbate.com hostname is unreachable
+// from serverless/datacenter IPs). Every probe below stays on this domain.
+const CB_HOST = "https://www.cb.xxx";
+
+export async function checkChaturbateApi(
   username: string,
 ): Promise<ChaturbateCheckResult | null> {
+  const slug = encodeURIComponent(username);
   try {
     const headers = {
       "User-Agent": UA,
       Accept: "application/json, text/plain, */*",
       "Accept-Language": "en-US,en;q=0.9",
-      Referer: `https://www.cb.xxx/${encodeURIComponent(username)}/`,
+      Referer: `${CB_HOST}/${slug}/`,
     };
 
     const [chatVideoRes, bioRes] = await Promise.allSettled([
-      fetch(`https://www.cb.xxx/api/chatvideocontext/${encodeURIComponent(username)}/`, {
+      fetch(`${CB_HOST}/api/chatvideocontext/${slug}/`, {
         headers,
         signal: AbortSignal.timeout(6000),
       }),
-      fetch(`https://www.cb.xxx/api/biocontext/${encodeURIComponent(username)}/`, {
+      fetch(`${CB_HOST}/api/biocontext/${slug}/`, {
         headers,
         signal: AbortSignal.timeout(6000),
       }),
@@ -75,9 +81,6 @@ async function checkChaturbateApi(
 
     if (chatVideoRes.status === "fulfilled") {
       const resp = chatVideoRes.value;
-      if (resp.status === 404) {
-        return { exists: false };
-      }
       if (resp.status === 403) {
         // Geoblocked or gender-restricted performer (e.g. access-denied)
         try {
@@ -87,7 +90,7 @@ async function checkChaturbateApi(
               exists: true,
               is_online: false,
               display_name: username,
-              avatar_url: `https://thumb.live.mmcdn.com/ri/${encodeURIComponent(username)}.jpg`,
+              avatar_url: `https://thumb.live.mmcdn.com/ri/${slug}.jpg`,
             };
           }
         } catch {}
@@ -95,8 +98,15 @@ async function checkChaturbateApi(
       if (resp.ok) {
         try {
           cData = await resp.json();
-        } catch {}
+        } catch {
+          // 200 with an HTML body = a Cloudflare/Turnstile interstitial, not a
+          // real answer. Leave cData null so we fall through to the explicit
+          // existence probe below instead of guessing.
+        }
       }
+      // NOTE: a 404 here is deliberately NOT treated as "does not exist".
+      // cb.xxx/Cloudflare also serves 404 to blocked datacenter IPs, and doing
+      // so blocked every Chaturbate request with a false "Performer not found".
     }
 
     if (bioRes.status === "fulfilled" && bioRes.value.ok) {
@@ -125,7 +135,7 @@ async function checkChaturbateApi(
       const avatarUrl =
         (cData.summary_card_image && typeof cData.summary_card_image === "string" && cData.summary_card_image.trim()) ||
         bData?.photo_sets?.[0]?.cover_url ||
-        `https://thumb.live.mmcdn.com/ri/${encodeURIComponent(username)}.jpg`;
+        `https://thumb.live.mmcdn.com/ri/${slug}.jpg`;
 
       return {
         exists: true,
@@ -140,17 +150,23 @@ async function checkChaturbateApi(
       };
     }
 
-    // Fallback: get_edge_hls_url_ajax (yt-dlp endpoint on chaturbate.com)
+    // Existence probe: get_edge_hls_url_ajax (same endpoint yt-dlp uses).
+    // `success` reflects whether the room EXISTS, independent of live state:
+    //   existing room (even offline) -> success:true, room_status:"offline"
+    //   nonexistent room            -> success:false, room_status:"offline"
+    // It also answers with a real status (private/group_show/...) for rooms it
+    // cannot stream, which also proves the room exists.
     try {
-      const ajaxRes = await fetch("https://chaturbate.com/get_edge_hls_url_ajax/", {
+      const ajaxRes = await fetch(`${CB_HOST}/get_edge_hls_url_ajax/`, {
         method: "POST",
         headers: {
           "User-Agent": CB_UA,
           "X-Requested-With": "XMLHttpRequest",
           Accept: "application/json",
           "Content-Type": "application/x-www-form-urlencoded",
+          Referer: `${CB_HOST}/${slug}/`,
         },
-        body: `room_slug=${encodeURIComponent(username)}`,
+        body: `room_slug=${slug}`,
         signal: AbortSignal.timeout(5000),
       });
       if (ajaxRes.ok) {
@@ -159,7 +175,9 @@ async function checkChaturbateApi(
           room_status?: string;
         };
         const roomStatus = (data.room_status ?? "").toLowerCase().trim();
-        const exists = !!data.success || KNOWN_CB_STATUSES.has(roomStatus);
+        // `success:false` + room_status "offline" is how cb.xxx reports an
+        // unknown room; any other known status means the room exists.
+        const exists = data.success === true || (KNOWN_CB_STATUSES.has(roomStatus) && roomStatus !== "offline");
         if (exists) {
           const isLive =
             roomStatus === "public" || roomStatus === "group_show" || roomStatus === "private";
@@ -167,14 +185,17 @@ async function checkChaturbateApi(
             exists: true,
             is_online: isLive,
             display_name: username,
-            avatar_url: `https://thumb.live.mmcdn.com/ri/${encodeURIComponent(username)}.jpg`,
+            avatar_url: `https://thumb.live.mmcdn.com/ri/${slug}.jpg`,
             room_status: roomStatus,
           };
         }
+        // Explicit JSON "no such room" -> a reliable negative.
         return { exists: false };
       }
     } catch {}
 
+    // Every probe was inconclusive (blocked / challenged / timed out). Report
+    // "unknown" rather than "not found" so the UI offers manual review.
     return null;
   } catch {
     return null;
@@ -409,6 +430,78 @@ async function enrichWithMirrors(rows: any[]): Promise<any[]> {
   return enrichWithSite(withMirrors);
 }
 
+interface TrackedPerformer {
+  username: string;
+  display_name: string | null;
+  avatar_url: string | null;
+  gender: string | null;
+  is_live: boolean;
+  site: string | null;
+  status: string | null;
+}
+
+/**
+ * Look a performer up in the catalogue / DVR fleet tables.
+ *
+ * A performer can be known to us — requested, approved, and queued for
+ * recording — before the first recording exists. Profile pages used to check
+ * only `linked_recordings` and 404 with "Performer not found" for every newly
+ * added performer until a capture landed.
+ */
+async function findTrackedPerformer(username: string): Promise<TrackedPerformer | null> {
+  const pattern = escapeLikePattern(username);
+  try {
+    const [assignmentRes, channelRes, recordingRes] = await Promise.all([
+      supabase
+        .from("channel_assignments")
+        .select("username,site,status,is_live")
+        .ilike("username", pattern)
+        .limit(1)
+        .maybeSingle(),
+      supabase
+        .from("channels")
+        .select("username,avatar_url,real_name,sex")
+        .ilike("username", pattern)
+        .limit(1)
+        .maybeSingle(),
+      // Last resort: the performer has recordings, just none with upload links
+      // yet (still processing). Without this they would 404 on their own page.
+      supabase
+        .from("recordings")
+        .select("username,gender")
+        .ilike("username", pattern)
+        .limit(1)
+        .maybeSingle(),
+    ]);
+
+    const assignment = assignmentRes?.data as
+      | { username?: string | null; site?: string | null; status?: string | null; is_live?: boolean | null }
+      | null;
+    const channel = channelRes?.data as
+      | { username?: string | null; avatar_url?: string | null; real_name?: string | null; sex?: string | null }
+      | null;
+    const recording = recordingRes?.data as
+      | { username?: string | null; gender?: string | null }
+      | null;
+
+    if (!assignment && !channel && !recording) return null;
+
+    const resolvedName = assignment?.username || channel?.username || recording?.username || username;
+    return {
+      username: resolvedName,
+      display_name: channel?.real_name?.trim() || resolvedName,
+      avatar_url: channel?.avatar_url ?? null,
+      gender: channel?.sex ?? recording?.gender ?? null,
+      is_live: !!assignment?.is_live,
+      site: assignment?.site ?? null,
+      status: assignment?.status ?? null,
+    };
+  } catch (err) {
+    logger.warn({ err, username }, "tracked-performer lookup failed");
+    return null;
+  }
+}
+
 router.get(
   "/performers/lookup",
   cache({ ttlSeconds: 120, staleSeconds: 300, tags: ["performers", "search"] }),
@@ -440,7 +533,7 @@ router.get(
 
       const profileUrl =
         platform === "chaturbate"
-          ? `https://chaturbate.com/${username}/${CB_AFFILIATE ? `?campaign=${CB_AFFILIATE}` : ''}`
+          ? `${CB_HOST}/${username}/${CB_AFFILIATE ? `?campaign=${CB_AFFILIATE}` : ''}`
           : `https://stripchat.com/${username}`;
 
       const result: LookupResult = {
@@ -895,7 +988,28 @@ router.get(
       }
 
       if (validRecordings.length === 0) {
-        res.status(404).json({ error: "Performer not found" });
+        // Not in the archive yet, but they may still be a performer we track
+        // (requested / approved / queued). Return a real profile with zero
+        // recordings so the page shows "no recordings yet" instead of a 404.
+        const tracked = await findTrackedPerformer(username);
+        if (!tracked) {
+          res.status(404).json({ error: "Performer not found" });
+          return;
+        }
+
+        res.json({
+          username: tracked.username,
+          recording_count: 0,
+          gender: tracked.gender,
+          display_name: tracked.display_name,
+          avatar_url: tracked.avatar_url,
+          is_live: tracked.is_live,
+          site: tracked.site,
+          pool_status: tracked.status,
+          in_pool: true,
+          recordings: [],
+          similar_performers: [],
+        });
         return;
       }
 

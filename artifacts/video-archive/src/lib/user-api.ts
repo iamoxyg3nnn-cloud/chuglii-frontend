@@ -1,6 +1,7 @@
 import { getSupabase } from "./supabase";
 import { resolveApiPath } from "./api-base";
 import type { SavedRecording } from "./bookmarks";
+import type { Recording } from "@workspace/api-client-react";
 
 async function authHeaders(): Promise<Record<string, string>> {
   const sb = await getSupabase();
@@ -272,6 +273,12 @@ export const userApi = {
     ),
 
   getFollows: () => apiFetch<PerformerFollow[]>("/api/user/follows"),
+  /**
+   * New recordings from performers the user explicitly follows.
+   * Drives the "New from your performers" rail; empty when they follow nobody.
+   */
+  getNewForYou: (limit = 12, days = 14) =>
+    apiFetch<Recording[]>(`/api/user/new-for-you?limit=${limit}&days=${days}`),
   addFollow: (performer_username: string) =>
     apiFetch("/api/user/follows", {
       method: "POST",

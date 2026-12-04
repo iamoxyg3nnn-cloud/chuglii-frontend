@@ -1,13 +1,11 @@
 import { Link } from "wouter";
 import { useState, useEffect, useMemo } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Layout } from "@/components/Layout";
 import { AdBanner } from "@/components/ads/AdBanner";
 import { AdLeaderboard } from "@/components/ads/AdLeaderboard";
 import { useMyRequests, useDeleteRequest, type UserRequest } from "@/lib/api";
 import { useAuth } from "@/contexts/AuthContext";
-import { useTrackedMutation } from "@/contexts/SyncStatusContext";
-import { userApi, type UserNotification } from "@/lib/user-api";
+import { useRequestNotifications } from "@/hooks/use-request-notifications";
 import { formatRelativeTime } from "@/lib/formatters";
 import { toast } from "@/hooks/use-toast";
 import {
@@ -147,35 +145,11 @@ export default function MyRequests() {
   );
 
   // Fetch notifications to mark related ones as read when viewing a request
-  const { data: notifications = [] } = useQuery({
-    queryKey: ["user", "notifications"],
-    queryFn: () => userApi.getNotifications(),
-    enabled: !!user,
-    staleTime: 10_000,
-  });
+  // Notifications that point at these requests are marked read as they are
+  // opened (see useRequestNotifications) — otherwise the bell badge never clears.
+  const { markRead, unreadIdsForRequest } = useRequestNotifications(!!user);
 
-  // Build a map: request ID → notification IDs
-  const requestNotifMap = useMemo(() => {
-    const map = new Map<number, number[]>();
-    for (const n of notifications as UserNotification[]) {
-      if (!n.related_id) continue;
-      const reqId = parseInt(n.related_id, 10);
-      if (isNaN(reqId)) continue;
-      const existing = map.get(reqId) ?? [];
-      existing.push(n.id);
-      map.set(reqId, existing);
-    }
-    return map;
-  }, [notifications]);
-
-  const queryClient = useQueryClient();
   const deleteRequest = useDeleteRequest();
-
-  const markOneRead = useTrackedMutation({
-    mutationFn: (ids: number[]) =>
-      userApi.markAsReadBatch(ids),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["user", "notifications"] }),
-  });
 
   const handleDelete = (id: number) => async () => {
     try {
@@ -268,11 +242,12 @@ export default function MyRequests() {
                   <button
                     key={key}
                     onClick={() => setStatusFilter(key)}
+                    aria-pressed={isActive}
                     className={`relative inline-flex items-center gap-1.5 h-8 px-2.5 text-xs font-medium rounded-lg border transition-all shrink-0 ${
                       isActive
                         ? (key === "all"
                             ? "border-primary/50 text-primary bg-primary/5"
-                            : `${getStatusConfig(key)?.bg} ${getStatusConfig(key)?.color} border-${getStatusConfig(key)?.color.replace("text-", "")}/30`
+                            : `${getStatusConfig(key).bg} ${getStatusConfig(key).color} ${getStatusConfig(key).border}`
                           )
                         : "border-border/50 text-muted-foreground hover:border-border hover:text-foreground"
                     }`}
@@ -301,10 +276,8 @@ export default function MyRequests() {
                       request={request}
                       onDelete={handleDelete(request.id)}
                       onViewRequest={() => {
-                        const ids = requestNotifMap.get(request.id);
-                        if (ids && ids.length > 0) {
-                          markOneRead.mutate(ids);
-                        }
+                        const ids = unreadIdsForRequest(request.id);
+                        if (ids.length > 0) markRead.mutate(ids);
                       }}
                     />
                   ))}

@@ -159,6 +159,117 @@ async function enrichRecordingsWithMirrors(supabaseUrl, headers, rows, siteMap) 
   });
 }
 
+// ─── Discovery ranking helpers ───────────────────────────────────────────────
+// The expensive part of ranking (13k rows × tag IDF × quality) runs in
+// Postgres — see supabase/migrations/028-recording-recommendations.sql. These
+// helpers only do the cheap, deterministic post-processing the edge is good at:
+// validating input, deduping, and spreading a rail across performers.
+//
+// Everything here is global: no per-user profile, no history, no storage. The
+// only per-request input is an optional list of ids to exclude so a rail never
+// repeats a recording already on screen.
+
+const REC_CARD_COLUMNS = "id,channel_id,username,filename,timestamp,room_title,tags,viewers,resolution,framerate,filesize,duration,gender,thumbnail_url,sprite_url,embed_url,preview_url,instance_id,created_at,updated_at";
+
+/** POST an RPC and return the row array, or null when the function is
+ *  unavailable (migration not applied yet) / errored — callers fall back. */
+async function callRankingRpc(supabaseUrl, headers, name, body) {
+  try {
+    const res = await fetch(`${supabaseUrl}/rest/v1/rpc/${name}`, {
+      method: "POST",
+      headers: { ...headers, "Content-Type": "application/json" },
+      body: JSON.stringify(body || {}),
+    });
+    if (!res.ok) return null;
+    const rows = await res.json();
+    return Array.isArray(rows) ? rows : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Parse `?exclude=a,b,c` into a deduped, capped array of safe ids. */
+function parseIdList(raw, max = 60) {
+  const out = [];
+  const seen = new Set();
+  for (const part of String(raw || "").split(",")) {
+    const id = part.trim();
+    if (!id || id.length > 64 || !/^[A-Za-z0-9_-]+$/.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+/** Mirror/cross-post dedupe key. Falls back to "" so we never collapse
+ *  unrelated rows that have no title at all. */
+function recordingTitleKey(item) {
+  const raw = String(item?.room_title || item?.filename || "")
+    .toLowerCase()
+    .replace(/\.[a-z0-9]{2,5}$/, " ")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
+  return raw.length >= 6 ? raw : "";
+}
+
+/**
+ * Trim a ranked pool down to `limit` while keeping the rail varied.
+ *
+ * Input order is the ranking (best first). We take at most `maxPerPerformer`
+ * per performer, then backfill from the overflow so a performer-heavy
+ * catalogue still fills the rail.
+ */
+function diversifyRecordings(rows, limit, opts = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  const target = Math.max(1, limit | 0);
+  const maxPerPerformer = Math.max(1, opts.maxPerPerformer | 0 || 2);
+  // Title-dedupe collapses same-`room_title` recordings (e.g. a performer who
+  // reuses one room title). Callers like per-video Recommendations don't want
+  // that; id-dedupe + maxPerPerformer still apply. Default keeps old behavior.
+  const dedupeTitles = opts.dedupeTitles !== false;
+
+  const picked = [];
+  const overflow = [];
+  const seenIds = new Set();
+  const seenTitles = new Set();
+  const perPerformer = new Map();
+
+  for (const item of list) {
+    if (!item || !item.id || seenIds.has(item.id)) continue;
+    const titleKey = recordingTitleKey(item);
+    if (dedupeTitles && titleKey && seenTitles.has(titleKey)) continue;
+
+    const performer = String(item.username || "").toLowerCase();
+    const count = perPerformer.get(performer) || 0;
+    if (performer && count >= maxPerPerformer) {
+      overflow.push(item);
+      continue;
+    }
+
+    seenIds.add(item.id);
+    if (dedupeTitles && titleKey) seenTitles.add(titleKey);
+    if (performer) perPerformer.set(performer, count + 1);
+    picked.push(item);
+    if (picked.length >= target) return picked;
+  }
+
+  for (const item of overflow) {
+    if (picked.length >= target) break;
+    if (seenIds.has(item.id)) continue;
+    seenIds.add(item.id);
+    picked.push(item);
+  }
+  return picked;
+}
+
+/** True when a search string uses the advanced syntax (tag:, performer:,
+ *  quotes, -negation). Those queries keep the legacy PostgREST path. */
+function isAdvancedSearch(raw) {
+  if (!raw) return false;
+  return tokenizeSearch(raw).some((token) => token.negated || token.kind !== "text");
+}
+
 // ─── Public playlists (user collections) helpers ─────────────────────────────
 // user_collections / user_collection_items are RLS-protected, so these routes
 // use the service-role key already preferred by handleApi. The response shape
@@ -370,6 +481,375 @@ async function updateAuthUserMetadata(supabaseUrl, serviceKey, userId, patch) {
   } catch (_) {
     return null;
   }
+}
+
+// ─── Notification preferences ────────────────────────────────────────────────
+// Migration 030 makes `user_notification_preferences` per-(user, type). Older
+// deployments stored the same object in auth user metadata, so reads start
+// from defaults, layer the legacy metadata, then overlay the table. Writes go
+// to the table first and are mirrored into metadata so a database that has not
+// been reconciled keeps the user's choice instead of silently dropping it.
+
+function defaultNotificationPrefs() {
+  const prefs = {};
+  for (const type of NOTIFICATION_TYPES) prefs[type] = { enabled: true, email_enabled: false };
+  return prefs;
+}
+
+function mergeNotificationPrefs(prefs, raw) {
+  if (!raw || typeof raw !== "object") return prefs;
+  for (const type of NOTIFICATION_TYPES) {
+    const value = raw[type];
+    if (!value || typeof value !== "object") continue;
+    prefs[type] = {
+      enabled: value.enabled !== false,
+      email_enabled: value.email_enabled === true,
+    };
+  }
+  return prefs;
+}
+
+async function fetchAuthUserMetadata(supabaseUrl, serviceKey, userId) {
+  if (!serviceKey) return null;
+  try {
+    const res = await fetch(
+      `${supabaseUrl}/auth/v1/admin/users/${encodeURIComponent(userId)}`,
+      { headers: { "apikey": serviceKey, "Authorization": `Bearer ${serviceKey}` } },
+    );
+    if (!res.ok) return null;
+    const body = await res.json();
+    return body?.user_metadata || null;
+  } catch (_) {
+    return null;
+  }
+}
+
+async function readNotificationPrefs(supabaseUrl, headers, userId, legacyMetadata) {
+  const prefs = defaultNotificationPrefs();
+  mergeNotificationPrefs(prefs, legacyMetadata);
+
+  try {
+    const res = await fetch(
+      `${supabaseUrl}/rest/v1/user_notification_preferences` +
+        `?select=notification_type,enabled,email_enabled&user_id=eq.${encodeURIComponent(userId)}`,
+      { headers },
+    );
+    if (res.ok) {
+      const rows = await res.json();
+      const raw = {};
+      for (const row of Array.isArray(rows) ? rows : []) {
+        raw[row.notification_type] = { enabled: row.enabled, email_enabled: row.email_enabled };
+      }
+      mergeNotificationPrefs(prefs, raw);
+      return { prefs, source: "table" };
+    }
+  } catch (_) {
+    // Fall back to whatever metadata carried.
+  }
+  return { prefs, source: "metadata" };
+}
+
+async function saveNotificationPrefs(supabaseUrl, serviceKey, headers, userId, updates) {
+  const current = (await readNotificationPrefs(supabaseUrl, headers, userId, null)).prefs;
+  const merged = mergeNotificationPrefs({ ...current }, updates);
+  const rows = NOTIFICATION_TYPES.map((type) => ({
+    user_id: userId,
+    notification_type: type,
+    enabled: merged[type].enabled,
+    email_enabled: merged[type].email_enabled,
+    updated_at: new Date().toISOString(),
+  }));
+
+  let wroteTable = false;
+  try {
+    const res = await fetch(
+      `${supabaseUrl}/rest/v1/user_notification_preferences?on_conflict=user_id,notification_type`,
+      {
+        method: "POST",
+        headers: { ...headers, "Prefer": "resolution=merge-duplicates,return=minimal" },
+        body: JSON.stringify(rows),
+      },
+    );
+    wroteTable = res.ok;
+  } catch (_) {
+    wroteTable = false;
+  }
+
+  const meta = await updateAuthUserMetadata(supabaseUrl, serviceKey, userId, {
+    notification_preferences: merged,
+  });
+
+  return { prefs: merged, wroteTable, wroteMetadata: !!meta };
+}
+
+async function readSoundPrefs(supabaseUrl, headers, userId, legacyMetadata) {
+  const prefs = {
+    sound_enabled: legacyMetadata?.sound_enabled !== false,
+    vibration_enabled: legacyMetadata?.vibration_enabled !== false,
+  };
+
+  try {
+    const res = await fetch(
+      `${supabaseUrl}/rest/v1/user_profiles?select=sound_enabled,vibration_enabled` +
+        `&user_id=eq.${encodeURIComponent(userId)}&limit=1`,
+      { headers },
+    );
+    if (res.ok) {
+      const rows = await res.json();
+      const row = Array.isArray(rows) ? rows[0] : null;
+      if (row) {
+        prefs.sound_enabled = row.sound_enabled !== false;
+        prefs.vibration_enabled = row.vibration_enabled !== false;
+      }
+    }
+  } catch (_) {
+    // Keep the metadata-derived defaults.
+  }
+
+  return prefs;
+}
+
+async function saveSoundPrefs(supabaseUrl, serviceKey, headers, userId, patch) {
+  let wroteTable = false;
+  try {
+    const res = await fetch(`${supabaseUrl}/rest/v1/user_profiles?on_conflict=user_id`, {
+      method: "POST",
+      headers: { ...headers, "Prefer": "resolution=merge-duplicates,return=minimal" },
+      body: JSON.stringify({ user_id: userId, ...patch, updated_at: new Date().toISOString() }),
+    });
+    wroteTable = res.ok;
+  } catch (_) {
+    wroteTable = false;
+  }
+
+  const meta = await updateAuthUserMetadata(supabaseUrl, serviceKey, userId, patch);
+  return wroteTable || !!meta;
+}
+
+async function shouldNotifyUser(supabaseUrl, serviceKey, headers, userId, type, legacyMetadata) {
+  try {
+    if (!NOTIFICATION_TYPES.includes(type)) return false;
+    const first = await readNotificationPrefs(supabaseUrl, headers, userId, legacyMetadata);
+    if (first.prefs[type]?.enabled === false) return false;
+    if (first.source === "table") return true;
+
+    // The preferences table was not readable (pre-migration schema). The
+    // recipient's choice may live in their metadata.
+    if (legacyMetadata === undefined) {
+      const meta = await fetchAuthUserMetadata(supabaseUrl, serviceKey, userId);
+      const prefs = mergeNotificationPrefs(defaultNotificationPrefs(), meta?.notification_preferences);
+      return prefs[type]?.enabled !== false;
+    }
+    return true;
+  } catch (_) {
+    return true;
+  }
+}
+
+async function deliverNotification(supabaseUrl, headers, userId, params) {
+  try {
+    const { type, message, relatedId } = params;
+    if (!NOTIFICATION_TYPES.includes(type) || !message) return false;
+    const res = await fetch(`${supabaseUrl}/rest/v1/user_notifications`, {
+      method: "POST",
+      headers: { ...headers, "Prefer": "return=minimal" },
+      body: JSON.stringify({
+        user_id: userId,
+        type,
+        message: String(message).slice(0, 2000),
+        related_id: relatedId === undefined || relatedId === null ? null : String(relatedId),
+        is_read: false,
+      }),
+    });
+    return res.ok;
+  } catch (_) {
+    // Delivery failures are non-critical and must never fail the caller.
+    return false;
+  }
+}
+
+/** Deliver an in-app notification to a user, honouring their preferences. */
+async function notifyUserInApp(supabaseUrl, serviceKey, headers, userId, params, legacyMetadata) {
+  if (!(await shouldNotifyUser(supabaseUrl, serviceKey, headers, userId, params.type, legacyMetadata))) {
+    return false;
+  }
+  return deliverNotification(supabaseUrl, headers, userId, params);
+}
+
+// ─── Requests ────────────────────────────────────────────────────────────────
+// The archive's request queue lived only in the Express server, so the deployed
+// worker answered POST /api/requests with its GET stub: the SPA reported
+// "Request submitted successfully!" while nothing was ever written (and no
+// request notification could ever exist). These routes mirror the Express
+// implementation.
+
+const REQUEST_PLATFORMS = new Set(["chaturbate", "stripchat"]);
+const REQUEST_STATUSES = new Set(["pending", "approved", "rejected", "done"]);
+const REQUEST_PRIORITIES = new Set(["low", "normal", "high"]);
+const REQUEST_COLUMNS =
+  "id,user_id,platform,performer_username,stream_link,notes,priority,status,created_at";
+const REQUEST_STATUS_LABELS = {
+  pending: "pending",
+  approved: "approved ✓",
+  rejected: "rejected ✗",
+  done: "completed ✓",
+};
+const REQUEST_USERNAME_RE = /^[a-zA-Z0-9_.-]{1,100}$/;
+
+// Defaults match the backend's pool editor (router_handler.go AddToPool):
+// 2160p, 60fps, 90-minute rotation. Omitted columns keep their DB defaults.
+const POOL_DEFAULTS = {
+  framerate: 60,
+  resolution: 2160,
+  max_duration: 90,
+};
+
+/** Path segments in cam-site URLs that are never the model's username. */
+const RESERVED_USERNAME_SEGMENTS = new Set([
+  "cam", "cams", "model", "models", "room", "rooms", "profile", "profiles",
+  "tag", "tags", "api", "en", "www", "m",
+]);
+
+/** Normalize a cam-site username the same way the Go backend does. */
+function normalizePerformerUsername(value) {
+  if (!value) return "";
+  return String(value)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, "");
+}
+
+/** Pull a username out of a Chaturbate/Stripchat profile URL. */
+function usernameFromStreamLink(link) {
+  const raw = String(link || "").trim();
+  if (!raw) return "";
+
+  try {
+    const url = new URL(/^https?:\/\//i.test(raw) ? raw : `https://${raw}`);
+    const segments = [
+      ...url.pathname.split("/"),
+      ...url.hash.replace(/^#/, "").split("/"),
+    ]
+      .map((segment) => {
+        try { return decodeURIComponent(segment); } catch (_) { return segment; }
+      })
+      .map((segment) => segment.trim())
+      .filter(Boolean);
+
+    for (let i = segments.length - 1; i >= 0; i--) {
+      if (RESERVED_USERNAME_SEGMENTS.has(segments[i].toLowerCase())) continue;
+      const username = normalizePerformerUsername(segments[i]);
+      if (username) return username;
+    }
+  } catch (_) {
+    // Fall through to the regex below for malformed URLs.
+  }
+
+  const match = raw.match(/(?:chaturbate\.com|stripchat\.com)\/(?:cam\/)?([^/?#]+)/i);
+  return match ? normalizePerformerUsername(match[1]) : "";
+}
+
+/** Escape PostgREST/Postgres LIKE metacharacters so a username matches literally. */
+function escapeLikePattern(value) {
+  return String(value).replace(/[\\%_*]/g, (ch) => `\\${ch}`);
+}
+
+function isSafeHttpUrl(value) {
+  return typeof value === "string" &&
+    value.length <= 2048 &&
+    /^https?:\/\//i.test(value.trim());
+}
+
+/** Find an existing request matching the (user, platform, performer/link) key. */
+async function findDuplicateRequest(supabaseUrl, headers, userId, platform, username, link) {
+  const params = new URLSearchParams({
+    select: REQUEST_COLUMNS,
+    user_id: `eq.${userId}`,
+    platform: `eq.${platform}`,
+    limit: "1",
+  });
+  if (username) params.set("performer_username", `ilike.${escapeLikePattern(username)}`);
+  if (link) params.set("stream_link", `eq.${link}`);
+
+  try {
+    const res = await fetch(`${supabaseUrl}/rest/v1/requests?${params}`, { headers });
+    if (!res.ok) return null;
+    const rows = await res.json();
+    return Array.isArray(rows) ? rows[0] ?? null : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+/** True when a DVR node already tracks this performer. */
+async function isAlreadyTracked(supabaseUrl, headers, username, platform) {
+  if (!username) return false;
+  try {
+    const res = await fetch(
+      `${supabaseUrl}/rest/v1/channel_assignments?select=assigned_node,status` +
+        `&username=ilike.${escapeLikePattern(username)}&site=eq.${encodeURIComponent(platform)}&limit=1`,
+      { headers },
+    );
+    if (!res.ok) return false;
+    const rows = await res.json();
+    const row = Array.isArray(rows) ? rows[0] : null;
+    return !!row && ["claimed", "recording", "unassigned"].includes(row.status);
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Approval → recording pool bridge (port of api-server request-pool.ts).
+ * The fleet records from `channel_assignments`, so approving a request has to
+ * queue the performer there or nothing is ever captured.
+ */
+async function addRequestToPool(supabaseUrl, headers, row) {
+  const site = String(row.platform || "").trim().toLowerCase();
+  if (!REQUEST_PLATFORMS.has(site)) {
+    throw new Error(`Request #${row.id} has an unsupported platform "${row.platform ?? ""}".`);
+  }
+
+  const username =
+    normalizePerformerUsername(row.performer_username) || usernameFromStreamLink(row.stream_link);
+  if (!username) {
+    throw new Error(
+      `Request #${row.id} has no performer username and no profile link to derive one from. ` +
+        `Edit the request to include one before approving it.`,
+    );
+  }
+
+  // channels catalogue row is best-effort, exactly like EnsureChannelExists.
+  try {
+    await fetch(`${supabaseUrl}/rest/v1/channels?on_conflict=username`, {
+      method: "POST",
+      headers: { ...headers, "Prefer": "resolution=ignore-duplicates,return=minimal" },
+      body: JSON.stringify({ username, created_at: Date.now() }),
+    });
+  } catch (_) {
+    // non-fatal
+  }
+
+  const res = await fetch(
+    `${supabaseUrl}/rest/v1/channel_assignments?on_conflict=username,site`,
+    {
+      method: "POST",
+      headers: { ...headers, "Prefer": "resolution=ignore-duplicates,return=minimal" },
+      body: JSON.stringify({
+        username,
+        site,
+        status: "unassigned",
+        is_live: false,
+        ...POOL_DEFAULTS,
+      }),
+    },
+  );
+
+  if (!res.ok) {
+    throw new Error(`Failed to add @${username} to the ${site} recording pool (HTTP ${res.status}).`);
+  }
+
+  return { username, site };
 }
 
 const DEFAULT_PREMIUM_SETTINGS = {
@@ -982,6 +1462,304 @@ async function handleUserApi(request, opts) {
     return res.ok ? ok() : fail();
   }
 
+  // ─── New from followed performers ─────────────────────────────────────────
+  // The only intentionally per-user discovery rail. It is driven solely by
+  // explicit follows — never by viewing behaviour or inferred preferences —
+  // and returns nothing when the user follows nobody.
+  if (path === "/api/user/new-for-you" && method === "GET") {
+    const followsRes = await pg(
+      `performer_follows?select=performer_username&user_id=eq.${uid}&order=followed_at.desc&limit=40`,
+    );
+    if (!followsRes.ok) return fail();
+    const follows = (await followsRes.json()) || [];
+    const names = [...new Set(follows.map((f) => String(f.performer_username || "").trim()).filter(Boolean))];
+    if (!names.length) return jsonResponse([], 200, noStore);
+
+    const rawLimit = parseInt(url.searchParams.get("limit") || "12", 10);
+    const limit = Math.min(24, Math.max(1, Number.isFinite(rawLimit) ? rawLimit : 12));
+    const rawDays = parseInt(url.searchParams.get("days") || "14", 10);
+    const days = Math.min(60, Math.max(1, Number.isFinite(rawDays) ? rawDays : 14));
+    const since = new Date(Date.now() - days * 86400000).toISOString();
+
+    const params = new URLSearchParams({
+      select: REC_CARD_COLUMNS,
+      username: `in.(${names.map((n) => searchArrayLiteral(n)).join(",")})`,
+      "timestamp": `gte.${since}`,
+      order: "timestamp.desc.nullslast,id.desc",
+      limit: String(limit),
+    });
+    const res = await fetch(`${supabaseUrl}/rest/v1/linked_recordings?${params}`, {
+      headers: postgrestHeaders,
+    });
+    if (!res.ok) return fail();
+    const rows = (await res.json()) || [];
+    const siteMap = await getSiteMap(supabaseUrl, postgrestHeaders);
+    const out = await enrichRecordingsWithMirrors(supabaseUrl, postgrestHeaders, rows, siteMap);
+    return jsonResponse(out, 200, noStore);
+  }
+
+  // ─── Requests ─────────────────────────────────────────────────────────────
+  // Full request queue: list own, submit, delete, plus the admin approve /
+  // reject path. Without these the deployed worker answered POST with the GET
+  // stub, so submissions were silently dropped and no request notification
+  // could ever be created.
+  if (path === "/api/requests") {
+    if (method === "GET") {
+      const res = await pg(
+        `requests?select=${REQUEST_COLUMNS}&user_id=eq.${uid}&order=created_at.desc&limit=200`,
+      );
+      return res.ok ? jsonResponse(await res.json(), 200, noStore) : fail();
+    }
+    if (method === "POST") {
+      if (rateLimitHit(`requests:${user.id}`, 10, 60_000)) {
+        return fail("Too many requests — please wait a moment and try again.", 429);
+      }
+
+      const body = await readJsonBody(request);
+      const platform = typeof body.platform === "string" ? body.platform.trim().toLowerCase() : "";
+      const rawLink = typeof body.stream_link === "string" ? body.stream_link.trim() : "";
+      const rawUsername = typeof body.performer_username === "string" ? body.performer_username.trim() : "";
+      const notes = typeof body.notes === "string" ? body.notes.trim() : "";
+      const priority = REQUEST_PRIORITIES.has(body.priority) ? body.priority : "normal";
+
+      if (!REQUEST_PLATFORMS.has(platform)) {
+        return fail("platform is required and must be 'chaturbate' or 'stripchat'", 400);
+      }
+      if (!rawUsername && !rawLink) {
+        return fail("performer_username or stream_link is required", 400);
+      }
+      if (rawLink && !isSafeHttpUrl(rawLink)) {
+        return fail("stream_link must be a valid http(s) URL (max 2048 chars)", 400);
+      }
+      if (rawUsername) {
+        if (rawUsername.length > 100) {
+          return fail("performer_username must be a string up to 100 characters", 400);
+        }
+        if (!REQUEST_USERNAME_RE.test(rawUsername)) {
+          return fail(
+            "performer_username may only contain letters, numbers, underscores, periods, or hyphens",
+            400,
+          );
+        }
+      }
+      if (notes.length > 1000) return fail("notes must be a string up to 1000 characters", 400);
+
+      const cleanUsername = rawUsername ? normalizePerformerUsername(rawUsername) : undefined;
+      const cleanLink = rawLink || undefined;
+
+      // Nothing to capture when the archive already has this performer.
+      if (cleanUsername) {
+        try {
+          const countRes = await fetch(
+            `${supabaseUrl}/rest/v1/recordings_with_links?select=id` +
+              `&username=ilike.${escapeLikePattern(cleanUsername)}&links=not.is.null&limit=0`,
+            { headers: { ...postgrestHeaders, "Prefer": "count=exact" } },
+          );
+          if (countRes.ok) {
+            const range = countRes.headers.get("content-range") || "";
+            const recordingCount = Number(range.split("/").pop());
+            if (Number.isFinite(recordingCount) && recordingCount > 0) {
+              return jsonResponse({
+                error:
+                  `@${cleanUsername} already has ${recordingCount} recording` +
+                  `${recordingCount === 1 ? "" : "s"} in the archive.`,
+                recording_count: recordingCount,
+              }, 409, noStore);
+            }
+          }
+        } catch (_) {
+          // Non-critical: fall through to the normal flow.
+        }
+      }
+
+      const alreadyTracked = cleanUsername
+        ? await isAlreadyTracked(supabaseUrl, postgrestHeaders, cleanUsername, platform)
+        : false;
+
+      const existing = await findDuplicateRequest(
+        supabaseUrl, postgrestHeaders, user.id, platform, cleanUsername, cleanLink,
+      );
+      const alreadyMessage = alreadyTracked
+        ? `@${cleanUsername} is already being tracked by our DVR fleet! You are registered for notifications when their next stream is captured.`
+        : undefined;
+      if (existing) {
+        return jsonResponse({
+          ...existing,
+          already_tracked: alreadyTracked,
+          message: alreadyMessage,
+        }, 200, noStore);
+      }
+
+      const initialStatus = alreadyTracked ? "approved" : "pending";
+      const insertRes = await pg("requests", {
+        method: "POST",
+        headers: returning,
+        body: JSON.stringify({
+          user_id: user.id,
+          platform,
+          performer_username: cleanUsername ?? null,
+          stream_link: cleanLink ?? null,
+          notes: notes || null,
+          priority,
+          status: initialStatus,
+        }),
+      });
+
+      if (!insertRes.ok) {
+        if (insertRes.status === 409) {
+          const dup = await findDuplicateRequest(
+            supabaseUrl, postgrestHeaders, user.id, platform, cleanUsername, cleanLink,
+          );
+          if (dup) {
+            return jsonResponse({
+              ...dup,
+              already_tracked: alreadyTracked,
+              message: alreadyMessage,
+            }, 200, noStore);
+          }
+        }
+        return fail("Failed to submit request. Please try again.");
+      }
+
+      const createdRows = await insertRes.json();
+      const created = Array.isArray(createdRows) ? createdRows[0] : null;
+      if (!created?.id) return fail("Failed to submit request. Please try again.");
+
+      const userMessage = alreadyTracked
+        ? `Good news! @${cleanUsername} is already being tracked by our DVR fleet. ` +
+          `We've added you to the alert list and will notify you as soon as their next stream is ready!`
+        : `Your request for @${cleanUsername ?? "a performer"} on ${platform} has been submitted and is pending review.`;
+
+      await notifyUserInApp(
+        supabaseUrl, serviceKey, postgrestHeaders, created.user_id,
+        { type: "request_submitted", message: userMessage, relatedId: created.id },
+        user.user_metadata,
+      );
+
+      return jsonResponse({
+        ...created,
+        already_tracked: alreadyTracked,
+        message: userMessage,
+      }, 201, noStore);
+    }
+    if (method === "DELETE") {
+      const res = await pg(`requests?user_id=eq.${uid}`, { method: "DELETE" });
+      if (!res.ok) return fail();
+
+      try {
+        await pg(
+          `user_notifications?user_id=eq.${uid}&type=in.(request_status,request_submitted)`,
+          { method: "DELETE" },
+        );
+      } catch (_) {
+        // Non-critical — notifications are cleaned up opportunistically.
+      }
+      return ok();
+    }
+  }
+
+  if (path === "/api/admin/requests" && method === "GET") {
+    if ((await resolveUserRole(supabaseUrl, postgrestHeaders, user)) !== "admin") {
+      return fail("Forbidden", 403);
+    }
+    const params = new URLSearchParams({
+      select: REQUEST_COLUMNS,
+      order: "created_at.desc",
+      limit: "500",
+    });
+    const status = url.searchParams.get("status");
+    if (status && REQUEST_STATUSES.has(status)) params.set("status", `eq.${status}`);
+
+    const res = await pg(`requests?${params}`);
+    return res.ok ? jsonResponse(await res.json(), 200, noStore) : fail();
+  }
+
+  const requestStatusMatch = path.match(/^\/api\/(?:admin\/)?requests\/([^/]+)\/status$/);
+  if (requestStatusMatch && method === "PATCH") {
+    if ((await resolveUserRole(supabaseUrl, postgrestHeaders, user)) !== "admin") {
+      return fail("Forbidden", 403);
+    }
+
+    const id = parseInt(decodeSegment(requestStatusMatch[1]), 10);
+    if (!Number.isFinite(id)) return fail("Invalid request ID", 400);
+
+    const body = await readJsonBody(request);
+    const status = body.status;
+    if (!REQUEST_STATUSES.has(status)) {
+      return fail("status must be one of: pending, approved, rejected, done", 400);
+    }
+
+    const res = await pg(`requests?id=eq.${id}`, {
+      method: "PATCH",
+      headers: returning,
+      body: JSON.stringify({ status }),
+    });
+    if (!res.ok) return fail("Failed to update status");
+
+    const updatedRows = await res.json();
+    const updated = Array.isArray(updatedRows) ? updatedRows[0] : null;
+    if (!updated) return fail("Request not found", 404);
+
+    // Approval has to queue the performer for the fleet, otherwise the request
+    // status changes but nothing is ever recorded.
+    if (status === "approved") {
+      try {
+        await addRequestToPool(supabaseUrl, postgrestHeaders, updated);
+      } catch (err) {
+        return fail(String(err?.message || err), 400);
+      }
+    }
+
+    const performerName = updated.performer_username ?? "a performer";
+    await notifyUserInApp(
+      supabaseUrl, serviceKey, postgrestHeaders, updated.user_id,
+      {
+        type: "request_status",
+        message:
+          `Your request for @${performerName} on ${updated.platform} has been ` +
+          `${REQUEST_STATUS_LABELS[status] ?? status}.`,
+        relatedId: updated.id,
+      },
+    );
+
+    return jsonResponse(updated, 200, noStore);
+  }
+
+  const requestDeleteMatch = path.match(/^\/api\/(admin\/)?requests\/([^/]+)$/);
+  if (requestDeleteMatch && method === "DELETE") {
+    const adminRoute = !!requestDeleteMatch[1];
+    if (adminRoute && (await resolveUserRole(supabaseUrl, postgrestHeaders, user)) !== "admin") {
+      return fail("Forbidden", 403);
+    }
+
+    const id = parseInt(decodeSegment(requestDeleteMatch[2]), 10);
+    if (!Number.isFinite(id)) return fail("Invalid request ID", 400);
+
+    const filter = adminRoute
+      ? `id=eq.${id}`
+      : `id=eq.${id}&user_id=eq.${uid}`;
+    const res = await pg(`requests?${filter}`, { method: "DELETE", headers: returning });
+    if (!res.ok) return fail("Failed to delete request");
+
+    const deleted = await res.json();
+    if (!Array.isArray(deleted) || deleted.length === 0) {
+      return fail("Request not found or not yours to delete", 404);
+    }
+
+    try {
+      await pg(
+        `user_notifications?related_id=eq.${encodeURIComponent(String(id))}` +
+          `&type=in.(request_status,request_submitted)` +
+          (adminRoute ? "" : `&user_id=eq.${uid}`),
+        { method: "DELETE" },
+      );
+    } catch (_) {
+      // Non-critical.
+    }
+
+    return ok();
+  }
+
   // ─── Notifications ────────────────────────────────────────────────────────
   // Accurate totals even when the client has only loaded the first page.
   if (path === "/api/user/notifications/stats" && method === "GET") {
@@ -1028,8 +1806,15 @@ async function handleUserApi(request, opts) {
     const body = await readJsonBody(request);
     const ids = body.ids;
     if (!Array.isArray(ids) || ids.length === 0) return fail("ids array required", 400);
+    if (ids.length > 500) return fail("too many ids (max 500)", 400);
+
+    const numericIds = [...new Set(ids)];
+    if (numericIds.some((id) => !Number.isSafeInteger(Number(id)) || Number(id) <= 0)) {
+      return fail("ids must be positive integers", 400);
+    }
+
     const res = await pg(
-      `user_notifications?user_id=eq.${uid}&id=in.(${ids.map((id) => encodeURIComponent(String(id))).join(",")})`,
+      `user_notifications?user_id=eq.${uid}&id=in.(${numericIds.map((id) => Number(id)).join(",")})`,
       { method: "PATCH", headers: postgrestHeaders, body: JSON.stringify({ is_read: true }) },
     );
     return res.ok ? ok() : fail();
@@ -1050,13 +1835,17 @@ async function handleUserApi(request, opts) {
   }
 
   // ─── Notification preferences ─────────────────────────────────────────────
+  // Table-first (migration 030) with an auth-metadata fallback for databases
+  // that have not been reconciled, so the Settings toggles work either way.
   if (path === "/api/user/notification-preferences") {
-    const saved = user.user_metadata?.notification_preferences || {};
     if (method === "GET") {
+      const { prefs } = await readNotificationPrefs(
+        supabaseUrl, postgrestHeaders, user.id, user.user_metadata?.notification_preferences,
+      );
       return jsonResponse(NOTIFICATION_TYPES.map((type) => ({
         type,
-        enabled: saved[type]?.enabled !== false,
-        email_enabled: saved[type]?.email_enabled === true,
+        enabled: prefs[type].enabled,
+        email_enabled: prefs[type].email_enabled,
       })), 200, noStore);
     }
     if (method === "PUT") {
@@ -1066,27 +1855,33 @@ async function handleUserApi(request, opts) {
       if (prefs.some((p) => !p || !NOTIFICATION_TYPES.includes(p.type))) {
         return fail("Invalid notification type: " + (prefs.find((p) => !p || !NOTIFICATION_TYPES.includes(p.type))?.type ?? "unknown"), 400);
       }
-      const updated = { ...saved };
+
+      const updates = {};
       for (const pref of prefs) {
-        updated[pref.type] = {
+        updates[pref.type] = {
           enabled: pref.enabled !== false,
           email_enabled: pref.email_enabled === true,
         };
       }
-      const result = await updateAuthUserMetadata(supabaseUrl, serviceKey, user.id, {
-        notification_preferences: updated,
-      });
-      return result ? ok() : fail();
+
+      const result = await saveNotificationPrefs(
+        supabaseUrl, serviceKey, postgrestHeaders, user.id, updates,
+      );
+      // Either store is enough: the table is canonical, metadata keeps
+      // un-migrated deployments (and the Cloudflare edge) working.
+      return result.wroteTable || result.wroteMetadata
+        ? ok()
+        : fail("Could not save notification preferences");
     }
   }
 
   // ─── Sound / vibration preferences ────────────────────────────────────────
   if (path === "/api/user/sound-preferences") {
     if (method === "GET") {
-      return jsonResponse({
-        sound_enabled: user.user_metadata?.sound_enabled !== false,
-        vibration_enabled: user.user_metadata?.vibration_enabled !== false,
-      }, 200, noStore);
+      const prefs = await readSoundPrefs(
+        supabaseUrl, postgrestHeaders, user.id, user.user_metadata,
+      );
+      return jsonResponse(prefs, 200, noStore);
     }
     if (method === "PUT") {
       const body = await readJsonBody(request);
@@ -1094,8 +1889,11 @@ async function handleUserApi(request, opts) {
       if (typeof body.sound_enabled === "boolean") patch.sound_enabled = body.sound_enabled;
       if (typeof body.vibration_enabled === "boolean") patch.vibration_enabled = body.vibration_enabled;
       if (!Object.keys(patch).length) return ok();
-      const result = await updateAuthUserMetadata(supabaseUrl, serviceKey, user.id, patch);
-      return result ? ok() : fail();
+
+      const saved = await saveSoundPrefs(
+        supabaseUrl, serviceKey, postgrestHeaders, user.id, patch,
+      );
+      return saved ? ok() : fail("Could not save sound preferences");
     }
   }
 
@@ -1190,6 +1988,10 @@ async function handleSitemap(request, env, url) {
   if (url.pathname === "/sitemap.xml") {
     const sitemapIndex = `<?xml version="1.0" encoding="UTF-8"?>
 <sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <sitemap>
+    <loc>${url.origin}/sitemap-cam.xml</loc>
+    <lastmod>${new Date().toISOString().split("T")[0]}</lastmod>
+  </sitemap>
   <sitemap>
     <loc>${url.origin}/sitemap-leaks.xml</loc>
     <lastmod>${new Date().toISOString().split("T")[0]}</lastmod>
@@ -1313,6 +2115,162 @@ async function handleSitemap(request, env, url) {
       headers: {
         "Content-Type": "application/xml; charset=utf-8",
         "Cache-Control": "public, max-age=3600, s-maxage=7200",
+      },
+    });
+  }
+
+  // ─── Cam archive sitemap (this session's addition; NOT the leak/japanese
+  //     scraper sitemaps, which are left untouched). Core public landing pages
+  //     are always listed; recording + performer detail URLs and tag landings
+  //     are included when detail indexing is on. `lastmod` only ever comes from
+  //     a real source timestamp, never a deploy time. ──────────────────────────
+  if (url.pathname === "/sitemap-cam.xml") {
+    const origin = url.origin;
+    const today = new Date().toISOString().split("T")[0];
+    const detailEnabled = env.SEO_INDEX_DETAIL_PAGES !== "false";
+
+    const toLastmod = (value) => {
+      if (!value) return null;
+      const d = new Date(value);
+      return Number.isNaN(d.getTime()) ? null : d.toISOString().slice(0, 10);
+    };
+    const xmlUrl = (loc, lastmod) =>
+      `  <url>\n    <loc>${escapeXml(loc)}</loc>${lastmod ? `\n    <lastmod>${lastmod}</lastmod>` : ""}\n  </url>`;
+
+    const coreEntries = [
+      { loc: `${origin}/` },
+      { loc: `${origin}/browse`, lastmod: today },
+      { loc: `${origin}/performers`, lastmod: today },
+      { loc: `${origin}/tags`, lastmod: today },
+      { loc: `${origin}/premium` },
+      { loc: `${origin}/playlists` },
+      { loc: `${origin}/content-removal` },
+    ];
+
+    const seenTags = new Set();
+    let recordingEntries = [];
+    let performerEntries = [];
+    let tagEntries = [];
+
+    try {
+      if (detailEnabled) {
+        // Page through linked_recordings (PostgREST caps rows per request).
+        const pageSize = 1000;
+        const maxRecordings = 50000;
+        const headers = {
+          apikey: supabaseKey,
+          Authorization: `Bearer ${supabaseKey}`,
+          "Content-Type": "application/json",
+        };
+        for (let start = 0; start < maxRecordings; start += pageSize) {
+          const res = await fetch(
+            `${supabaseUrl}/rest/v1/linked_recordings` +
+              `?select=id,username,room_title,filename,tags,thumbnail_url,sprite_url,timestamp,created_at,updated_at,duration` +
+              `&order=timestamp.desc.nullslast,id.desc&limit=${pageSize}&offset=${start}`,
+            { headers },
+          );
+          if (!res.ok) break;
+          const rows = await res.json();
+          if (!Array.isArray(rows) || rows.length === 0) break;
+
+          for (const r of rows) {
+            if (r == null || r.id == null || r.id === "") continue;
+            const title =
+              (r.room_title && String(r.room_title).trim()) ||
+              (r.filename && String(r.filename).trim()) ||
+              `Cam recording${r.username ? ` by ${r.username}` : ""}`;
+            const videoTags = Array.isArray(r.tags)
+              ? r.tags.filter((t) => typeof t === "string" && t.trim()).slice(0, 32)
+              : [];
+            for (const t of videoTags) seenTags.add(t.trim());
+
+            const thumbnail =
+              (r.thumbnail_url && String(r.thumbnail_url).trim()) ||
+              (r.sprite_url && String(r.sprite_url).trim()) || "";
+            const lastmod = toLastmod(r.updated_at || r.timestamp || r.created_at);
+            const pubDate = r.timestamp || r.created_at || null;
+            const durSecs = typeof r.duration === "number" && r.duration > 0 ? Math.round(r.duration) : null;
+
+            recordingEntries.push(
+              `  <url>\n    <loc>${escapeXml(`${origin}/video/${encodeURIComponent(String(r.id))}`)}</loc>` +
+                (lastmod ? `\n    <lastmod>${lastmod}</lastmod>` : "") +
+                `\n    <video:video>` +
+                (thumbnail ? `\n      <video:thumbnail_loc>${escapeXml(thumbnail)}</video:thumbnail_loc>` : "") +
+                `\n      <video:title>${escapeXml(title)}</video:title>` +
+                `\n      <video:description>${escapeXml(`${title}${r.username ? ` — adult cam recording by ${r.username}` : ""}`)}</video:description>` +
+                (durSecs ? `\n      <video:duration>${durSecs}</video:duration>` : "") +
+                (pubDate && !Number.isNaN(new Date(pubDate).getTime())
+                  ? `\n      <video:publication_date>${new Date(pubDate).toISOString()}</video:publication_date>` : "") +
+                `\n      <video:family_friendly>no</video:family_friendly>` +
+                videoTags.map((t) => `\n      <video:tag>${escapeXml(t.slice(0, 256))}</video:tag>`).join("") +
+                `\n    </video:video>\n  </url>`,
+            );
+          }
+          if (rows.length < pageSize) break;
+        }
+
+        // Performer detail pages.
+        try {
+          const perfRes = await fetch(`${supabaseUrl}/rest/v1/rpc/get_performer_stats`, {
+            method: "POST",
+            headers,
+            body: "{}",
+          });
+          if (perfRes.ok) {
+            const performers = await perfRes.json();
+            const names = new Set();
+            if (Array.isArray(performers)) {
+              for (const p of performers) {
+                const name = (p && p.username ? String(p.username) : "").trim();
+                if (!name || names.has(name)) continue;
+                names.add(name);
+                performerEntries.push(
+                  xmlUrl(`${origin}/performers/${encodeURIComponent(name)}`, toLastmod(p.latest_timestamp)),
+                );
+              }
+            }
+          }
+        } catch { /* performer stats unavailable */ }
+      }
+
+      // Tag landing pages (non-leak; from get_tag_counts, MIN_TAG_RECORDINGS = 1).
+      try {
+        const tagRes = await fetch(`${supabaseUrl}/rest/v1/rpc/get_tag_counts`, {
+          method: "POST",
+          headers: { apikey: supabaseKey, Authorization: `Bearer ${supabaseKey}`, "Content-Type": "application/json" },
+          body: "{}",
+        });
+        if (tagRes.ok) {
+          const tags = await tagRes.json();
+          if (Array.isArray(tags)) {
+            for (const row of tags) {
+              const tag = (row && row.tag ? String(row.tag) : "").trim();
+              const count = Number(row?.count ?? 0);
+              if (!tag || !Number.isFinite(count) || count < 1) continue;
+              tagEntries.push(xmlUrl(`${origin}/browse?tags=${encodeURIComponent(tag)}`, null));
+            }
+          }
+        }
+      } catch { /* tag counts unavailable */ }
+      // Tags seen only inside recordings still deserve a landing entry.
+      for (const tag of seenTags) {
+        if (!tagEntries.some((e) => e.includes(`tags=${encodeURIComponent(tag)}`))) {
+          tagEntries.push(xmlUrl(`${origin}/browse?tags=${encodeURIComponent(tag)}`, null));
+        }
+      }
+    } catch { /* serve core entries on any upstream error */ }
+
+    const allUrls = [...coreEntries.map((e) => xmlUrl(e.loc, e.lastmod ?? null)), ...recordingEntries, ...performerEntries, ...tagEntries];
+    const xml =
+      `<?xml version="1.0" encoding="UTF-8"?>\n` +
+      `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"\n        xmlns:video="http://www.google.com/schemas/sitemap-video/1.1">\n` +
+      allUrls.join("\n") +
+      `\n</urlset>`;
+
+    return new Response(xml, {
+      headers: {
+        "Content-Type": "application/xml; charset=utf-8",
+        "Cache-Control": "public, max-age=3600, s-maxage=21600, stale-while-revalidate=86400, stale-if-error=86400",
       },
     });
   }
@@ -1557,8 +2515,8 @@ export default {
       }
     }
 
-    // 3. Dynamic Sitemaps (/sitemap.xml, /sitemap-leaks.xml, /sitemap-japanese.xml)
-    if (url.pathname === "/sitemap.xml" || url.pathname === "/sitemap-leaks.xml" || url.pathname === "/sitemap-japanese.xml") {
+    // 3. Dynamic Sitemaps (/sitemap.xml, /sitemap-cam.xml, /sitemap-leaks.xml, /sitemap-japanese.xml)
+    if (url.pathname === "/sitemap.xml" || url.pathname === "/sitemap-cam.xml" || url.pathname === "/sitemap-leaks.xml" || url.pathname === "/sitemap-japanese.xml") {
       try {
         const sitemapRes = await handleSitemap(request, env, url);
         if (sitemapRes) return sitemapRes;
@@ -4812,7 +5770,14 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
   // ─── Account / user-data API ────────────────────────────────────────────
   // Public username login plus bearer-authenticated profile, role, saved,
   // history, watch-later, collections, follows, notifications and preferences.
-  if (path === "/api/user" || path.startsWith("/api/user/")) {
+  if (
+    path === "/api/user" ||
+    path.startsWith("/api/user/") ||
+    path === "/api/requests" ||
+    path.startsWith("/api/requests/") ||
+    path === "/api/admin/requests" ||
+    path.startsWith("/api/admin/requests/")
+  ) {
     return handleUserApi(request, {
       path,
       url,
@@ -4945,23 +5910,67 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
   }
 
   // GET /api/recordings/recommendations
+  // Global, content-driven ranking (see migration 028 + 029). `mode` selects the
+  // blend; `exclude` keeps a client rail free of items already on screen.
+  // Optional `id` (current recording): per-video "More like this" — passed to the
+  // ranker as `p_id` so it excludes self and adds per-video similarity
+  // (migration 029). Omit `id` for the global home rail.
   if (path === "/api/recordings/recommendations") {
     const limit = Math.min(30, Math.max(1, parseInt(url.searchParams.get("limit") || "16", 10)));
-    const restUrl = `${supabaseUrl}/rest/v1/linked_recordings?select=id,channel_id,username,filename,timestamp,room_title,tags,viewers,resolution,framerate,filesize,duration,gender,thumbnail_url,sprite_url,embed_url,preview_url,instance_id,created_at,updated_at&limit=${limit}&order=timestamp.desc`;
-    const [res, siteMap] = await Promise.all([
-      fetch(restUrl, { headers: postgrestHeaders }),
+    const page = Math.max(1, parseInt(url.searchParams.get("page") || "1", 10));
+    const modeRaw = String(url.searchParams.get("mode") || "blend").toLowerCase();
+    const mode = ["blend", "trending", "fresh"].includes(modeRaw) ? modeRaw : "blend";
+    const rawRecId = url.searchParams.get("id") || null;
+    const recId = rawRecId && rawRecId.length <= 64 && /^[A-Za-z0-9_-]+$/.test(rawRecId) ? rawRecId : null;
+    // Always exclude the current video; merge with any caller-supplied excludes.
+    const excludeIds = [...new Set([...(recId ? [recId] : []), ...parseIdList(url.searchParams.get("exclude"), 80)])];
+    // Page N is "first N×limit of the diverse order", sliced — the RPC pool is
+    // stable, so page 2 continues rather than repeating page 1.
+    const desired = Math.min(60, limit * page);
+
+    const [ranked, siteMap] = await Promise.all([
+      callRankingRpc(supabaseUrl, postgrestHeaders, "get_recommended_recordings", {
+        p_limit: desired,
+        p_exclude: excludeIds,
+        p_mode: mode,
+        p_id: recId,
+      }),
       getSiteMap(supabaseUrl, postgrestHeaders),
     ]);
-    const data = await res.json();
-    const enriched = await enrichRecordingsWithMirrors(supabaseUrl, postgrestHeaders, data || [], siteMap);
+
+    let rows;
+    if (ranked && ranked.length) {
+      // The RPC returns 3× the requested rows so this trim still fills `limit`.
+      // dedupeTitles:false — per-video + same-performer recs often share
+      // `room_title`; don't collapse them (id-dedupe + maxPerPerformer still apply).
+      rows = diversifyRecordings(ranked, desired, { dedupeTitles: false }).slice((page - 1) * limit, page * limit);
+    } else {
+      // Fallback for a database without the ranking migration: the previous
+      // newest-first behaviour, still honouring `exclude`.
+      const params = new URLSearchParams({
+        select: REC_CARD_COLUMNS,
+        limit: String(limit),
+        order: "timestamp.desc.nullslast,id.desc",
+      });
+      if (excludeIds.length) params.set("id", `not.in.(${excludeIds.map(encodeURIComponent).join(",")})`);
+      const res = await fetch(`${supabaseUrl}/rest/v1/linked_recordings?${params}`, {
+        headers: postgrestHeaders,
+      });
+      rows = res.ok ? (await res.json()) || [] : [];
+    }
+
+    const enriched = await enrichRecordingsWithMirrors(supabaseUrl, postgrestHeaders, rows, siteMap);
     return jsonResponse({
       data: enriched,
       total: enriched.length,
-      page: 1,
+      page,
       limit,
-      totalPages: 1,
+      // The ranker surfaces at most 60 picks per mode; expose that as the
+      // pagination ceiling instead of pretending the list is endless.
+      totalPages: Math.max(1, Math.ceil(60 / limit)),
+      mode,
     }, 200, {
-      "Cache-Control": "public, s-maxage=60, stale-while-revalidate=180",
+      "Cache-Control": "public, s-maxage=120, stale-while-revalidate=300",
     });
   }
 
@@ -4978,6 +5987,38 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
     const sort = searchParams.get("sort") || "newest";
 
     const offset = (page - 1) * limit;
+
+    // "Best match": rank by tag/text relevance instead of raw recency.
+    // Advanced search syntax and the username filter keep the legacy path so
+    // existing deep links behave exactly as before.
+    if (sort === "relevant" || sort === "relevance" || sort === "best") {
+      const tagList = (tags || "").split(",").map((t) => t.trim()).filter(Boolean);
+      if (!username && !isAdvancedSearch(search)) {
+        const ranked = await callRankingRpc(supabaseUrl, postgrestHeaders, "get_smart_recordings", {
+          p_tags: tagList,
+          p_gender: gender || null,
+          p_resolution: resolution || null,
+          p_search: search || null,
+          p_limit: limit,
+          p_offset: offset,
+        });
+        if (ranked) {
+          const total = ranked.length ? Number(ranked[0].total ?? ranked.length) : 0;
+          const siteMap = await getSiteMap(supabaseUrl, postgrestHeaders);
+          const enriched = await enrichRecordingsWithMirrors(supabaseUrl, postgrestHeaders, ranked, siteMap);
+          return jsonResponse({
+            data: enriched,
+            total,
+            totalIsEstimate: false,
+            page,
+            limit,
+            totalPages: Math.max(1, Math.ceil(total / limit)),
+          }, 200, {
+            "Cache-Control": "public, s-maxage=120, stale-while-revalidate=300",
+          });
+        }
+      }
+    }
 
     const params = new URLSearchParams();
     params.set("select", "id,channel_id,username,filename,timestamp,room_title,tags,viewers,resolution,framerate,filesize,duration,gender,thumbnail_url,sprite_url,embed_url,preview_url,instance_id,created_at,updated_at");
@@ -5045,9 +6086,69 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
   }
 
   // GET /api/recordings/related
+  // Ranked server-side: same performer + IDF-weighted shared tags + duration /
+  // gender affinity + freshness. Falls back to the older PostgREST scoring when
+  // the ranking function is unavailable.
   if (path === "/api/recordings/related") {
     const limit = Math.min(24, Math.max(1, parseInt(url.searchParams.get("limit") || "8", 10)));
     const id = url.searchParams.get("id") || "";
+    const excludeIds = parseIdList(url.searchParams.get("exclude"), 40);
+    const siteMap = await getSiteMap(supabaseUrl, postgrestHeaders);
+
+    // ?same_performer=1: "More from performer" — return OTHER videos by the SAME
+    // performer only (newest first), NOT a mixed same-performer-or-shared-tag
+    // pool trimmed to `limit`, and NOT capped at maxPerPerformer. Otherwise a
+    // performer with >2 videos still shows only 2.
+    const samePerformerOnly = ["1", "true"].includes(String(url.searchParams.get("same_performer") || "").toLowerCase());
+    if (samePerformerOnly && id) {
+      let username = url.searchParams.get("username") || "";
+      if (!username) {
+        try {
+          const curRes = await fetch(
+            `${supabaseUrl}/rest/v1/linked_recordings?id=eq.${encodeURIComponent(id)}&select=username&limit=1`,
+            { headers: postgrestHeaders },
+          );
+          if (curRes.ok) {
+            const [row] = await curRes.json();
+            if (row) username = row.username || "";
+          }
+        } catch { /* fall through with empty username */ }
+      }
+      if (username) {
+        const exclusion = [...new Set([id, ...excludeIds])].map(encodeURIComponent).join(",");
+        const sameUrl =
+          `${supabaseUrl}/rest/v1/linked_recordings?select=${REC_CARD_COLUMNS}` +
+          `&username=eq.${encodeURIComponent(username)}` +
+          `&id=not.in.(${exclusion})` +
+          `&thumbnail_url=not.is.null` +
+          `&order=timestamp.desc.nullslast,id.desc` +
+          `&limit=${limit}`;
+        const sameRes = await fetch(sameUrl, { headers: postgrestHeaders });
+        const sameRows = sameRes.ok ? ((await sameRes.json()) || []) : [];
+        const out = await enrichRecordingsWithMirrors(supabaseUrl, postgrestHeaders, sameRows.slice(0, limit), siteMap);
+        return jsonResponse(out, 200, {
+          "Cache-Control": "public, s-maxage=180, stale-while-revalidate=600",
+        });
+      }
+      // Unknown performer → empty rail rather than a mixed pool.
+      return jsonResponse([], 200, { "Cache-Control": "public, s-maxage=60" });
+    }
+
+    if (id) {
+      const ranked = await callRankingRpc(supabaseUrl, postgrestHeaders, "get_related_recordings", {
+        p_id: id,
+        p_limit: limit,
+        p_exclude: excludeIds,
+      });
+      if (ranked && ranked.length) {
+        const trimmed = diversifyRecordings(ranked, limit, { maxPerPerformer: 2 });
+        const out = await enrichRecordingsWithMirrors(supabaseUrl, postgrestHeaders, trimmed, siteMap);
+        return jsonResponse(out, 200, {
+          "Cache-Control": "public, s-maxage=180, stale-while-revalidate=600",
+        });
+      }
+    }
+
     let username = url.searchParams.get("username") || "";
     let tags = [];
     // Resolve the current item's performer + tags so "related" is actually
@@ -5081,10 +6182,7 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
       restUrl += `&tags=ov.{${cleanTags.join(",")}}`;
     }
     if (id) restUrl += `&id=neq.${encodeURIComponent(id)}`;
-    const [res, siteMap] = await Promise.all([
-      fetch(restUrl, { headers: postgrestHeaders }),
-      getSiteMap(supabaseUrl, postgrestHeaders),
-    ]);
+    const res = await fetch(restUrl, { headers: postgrestHeaders });
     const data = res.ok ? (await res.json()) || [] : [];
     // Rank: same performer first, then shared-tag count, then recency.
     const tagSet = new Set(cleanTags.map((t) => t.toLowerCase()));
@@ -5172,26 +6270,42 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
   const performerMatch = path.match(/^\/api\/performers\/([a-zA-Z0-9_.-]+)$/);
   if (performerMatch) {
     const username = performerMatch[1];
-    const [chanRes, recRes, siteMap] = await Promise.all([
+    const [chanRes, recRes, similar, siteMap] = await Promise.all([
       fetch(`${supabaseUrl}/rest/v1/channels?username=eq.${encodeURIComponent(username)}&select=*`, { headers: postgrestHeaders }),
       fetch(`${supabaseUrl}/rest/v1/linked_recordings?username=eq.${encodeURIComponent(username)}&select=*&order=timestamp.desc&limit=50`, { headers: postgrestHeaders }),
+      // Global content similarity (shared tags, IDF-weighted). Null when the
+      // ranking migration is not installed; the SPA renders nothing then.
+      callRankingRpc(supabaseUrl, postgrestHeaders, "get_similar_performers", {
+        p_username: username,
+        p_limit: 12,
+      }),
       getSiteMap(supabaseUrl, postgrestHeaders),
     ]);
     const chan = await chanRes.json();
     const recs = await recRes.json();
     const performer = chan[0] || { username, display_name: username };
     const enrichedRecs = await enrichRecordingsWithMirrors(supabaseUrl, postgrestHeaders, recs || [], siteMap);
+    const similarPerformers = (similar || [])
+      .filter((row) => row && row.username && row.username !== username)
+      .slice(0, 12)
+      .map((row) => ({
+        username: String(row.username),
+        recording_count: Number(row.recording_count || 0),
+        shared_tags: Number(row.shared_tags || 0),
+        latest_thumbnail: row.latest_thumbnail || row.sprite_url || null,
+        pick_id: row.pick_id || null,
+        site: resolveSite(row, siteMap),
+      }));
     return jsonResponse({
       performer: withResolvedSite(performer, siteMap),
       recordings: enrichedRecs,
       totalRecordings: recs ? recs.length : 0,
+      similar_performers: similarPerformers,
     });
   }
 
-  // GET /api/requests
-  if (path === "/api/requests") {
-    return jsonResponse({ requests: [], total: 0 });
-  }
+  // Request queue (GET/POST/DELETE /api/requests, admin PATCH) is handled by
+  // handleUserApi — the old stub that answered POST with an empty list is gone.
 
   // ── Reactions ─────────────────────────────────────────────────────────────
   // GET  /api/reactions?recording_id=&session_id=

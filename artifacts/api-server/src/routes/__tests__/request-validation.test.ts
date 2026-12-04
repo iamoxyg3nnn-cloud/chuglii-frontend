@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import requestsRouter from "../requests.js";
+import { escapeLikePattern } from "../../lib/sql-like.js";
 
 function makeRes() {
   const state = { code: 200, body: null as any };
@@ -111,5 +112,34 @@ describe("POST /requests input validation", () => {
     await postHandler(req, res);
     expect(res.statusCode).toBe(400);
     expect(res.body.error).toContain("notes must be a string up to 1000 characters");
+  });
+
+  it("rejects LIKE wildcard characters in performer_username", async () => {
+    // `%` and `*` would otherwise become patterns in the archive / DVR-fleet
+    // duplicate checks and match an unrelated performer.
+    for (const username of ["ab%cd", "a*", "50%"]) {
+      const res = makeRes();
+      await postHandler(makeReq({ platform: "chaturbate", performer_username: username }), res);
+      expect(res.statusCode).toBe(400);
+      expect(res.body.error).toContain("performer_username may only contain letters, numbers");
+    }
+  });
+
+  it("escapes LIKE metacharacters so `_` usernames match literally", () => {
+    // `_` IS a legal username character, so it can't be rejected — it has to be
+    // escaped before being handed to PostgREST's ILIKE.
+    expect(escapeLikePattern("a_b")).toBe("a\\_b");
+    expect(escapeLikePattern("100%real")).toBe("100\\%real");
+    expect(escapeLikePattern("star*name")).toBe("star\\*name");
+    expect(escapeLikePattern("back\\slash")).toBe("back\\\\slash");
+    expect(escapeLikePattern("normal-user.1")).toBe("normal-user.1");
+  });
+
+  it("rejects performer_username with path/whitespace characters", async () => {
+    for (const username of ["has space", "../escape", "<script>"]) {
+      const res = makeRes();
+      await postHandler(makeReq({ platform: "stripchat", performer_username: username }), res);
+      expect(res.statusCode).toBe(400);
+    }
   });
 });

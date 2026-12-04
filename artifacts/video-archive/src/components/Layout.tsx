@@ -112,16 +112,16 @@ export function AgeGate() {
       }}
     >
       <DialogPrimitive.Portal>
-        <DialogPrimitive.Overlay className="fixed inset-0 z-[100001] bg-black data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
+        <DialogPrimitive.Overlay className="fixed inset-0 z-[100001] bg-background data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0" />
         <DialogPrimitive.Content
-          className="splash-18 fixed inset-0 z-[100002] w-screen h-screen min-h-screen bg-black overflow-y-auto outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0"
+          className="splash-18 fixed inset-0 z-[100002] w-screen h-screen min-h-screen bg-background overflow-y-auto outline-none data-[state=open]:animate-in data-[state=closed]:animate-out data-[state=closed]:fade-out-0 data-[state=open]:fade-in-0"
           onEscapeKeyDown={(event) => event.preventDefault()}
           onPointerDownOutside={(event) => event.preventDefault()}
         >
           {showTerms ? (
             <div className="w-full max-w-lg my-auto px-6 py-10 text-center font-sans">
               <DialogPrimitive.Title
-                className="text-base uppercase tracking-[0.25em] text-[#cccccc] mb-6 font-semibold"
+                className="text-base uppercase tracking-[0.25em] text-foreground mb-6 font-semibold"
                 style={{ fontFamily: '"Montserrat Alternates", sans-serif' }}
               >
                 Terms of Use
@@ -129,43 +129,43 @@ export function AgeGate() {
               <DialogPrimitive.Description className="sr-only">
                 Terms and conditions for using the Chuglii recording archive.
               </DialogPrimitive.Description>
-              <div className="text-sm text-[#888888] leading-relaxed space-y-4 max-h-[60vh] overflow-y-auto pr-2 text-left bg-[#111111] p-5 rounded-lg border border-[#222222]">
+              <div className="text-sm text-muted-foreground leading-relaxed space-y-4 max-h-[60vh] overflow-y-auto pr-2 text-left bg-card p-5 rounded-lg border border-border">
                 <p>
                   By accessing this site, you agree to the following terms and conditions. If you do not
                   agree with any part of these terms, you must not use this site.
                 </p>
                 <p>
-                  <strong className="text-white">Age Restriction.</strong> This site contains adult material intended only for
+                  <strong className="text-foreground">Age Restriction.</strong> This site contains adult material intended only for
                   people who are at least 18 years old or the age of majority in their location, whichever
                   is higher. By entering, you confirm that you meet the applicable age requirement.
                 </p>
                 <p>
-                  <strong className="text-white">Personal Use.</strong> Content on this site is provided for personal,
+                  <strong className="text-foreground">Personal Use.</strong> Content on this site is provided for personal,
                   non-commercial viewing only. You may not download, redistribute, or reproduce any
                   content without explicit permission.
                 </p>
                 <p>
-                  <strong className="text-white">User Conduct.</strong> You agree not to use the site for any unlawful purpose
+                  <strong className="text-foreground">User Conduct.</strong> You agree not to use the site for any unlawful purpose
                   or to violate any applicable laws. Harassment, abuse, or harmful behavior toward other
                   users will result in account termination.
                 </p>
                 <p>
-                  <strong className="text-white">Privacy.</strong> Your privacy is important to us. Please review our Privacy
+                  <strong className="text-foreground">Privacy.</strong> Your privacy is important to us. Please review our Privacy
                   Policy to understand how we collect and handle your data.
                 </p>
                 <p>
-                  <strong className="text-white">Disclaimer.</strong> All content is provided "as is" without warranty of any
+                  <strong className="text-foreground">Disclaimer.</strong> All content is provided "as is" without warranty of any
                   kind. The site operators are not responsible for user-submitted content or external links.
                 </p>
                 <p>
-                  <strong className="text-white">Changes.</strong> These terms may be updated at any time. Continued use of the
+                  <strong className="text-foreground">Changes.</strong> These terms may be updated at any time. Continued use of the
                   site after changes constitutes acceptance of the new terms.
                 </p>
               </div>
               <div className="mt-6 text-center">
                 <button
                   type="button"
-                  className="h-9 px-6 rounded text-sm text-[#aaaaaa] border border-[#444444] hover:text-white hover:border-[#666666] transition-colors"
+                  className="h-9 px-6 rounded text-sm text-muted-foreground border border-border hover:text-foreground hover:border-foreground transition-colors"
                   onClick={() => setShowTerms(false)}
                 >
                   Back
@@ -206,10 +206,10 @@ export function AgeGate() {
                 Yes, I'm over 18
               </button>
 
-              <div className="mt-8 flex items-center justify-center gap-3 text-xs text-[#555555]">
+              <div className="mt-8 flex items-center justify-center gap-3 text-xs text-muted-foreground/70">
                 <button
                   type="button"
-                  className="hover:text-[#888888] transition-colors"
+                  className="hover:text-foreground transition-colors"
                   onClick={() => window.location.replace("https://www.google.com/")}
                 >
                   Exit
@@ -217,7 +217,7 @@ export function AgeGate() {
                 <span aria-hidden="true">·</span>
                 <button
                   type="button"
-                  className="hover:text-[#888888] transition-colors"
+                  className="hover:text-foreground transition-colors"
                   onClick={() => setShowTerms(true)}
                 >
                   Terms of Use

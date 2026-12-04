@@ -1,11 +1,11 @@
 import { Router, type IRouter, type Request, type Response } from "express";
 import { supabase, fetchAll } from "../lib/supabase.js";
-import { notifyUser } from "../lib/notify.js";
 import { requireRole } from "../middleware/requireRole.js";
 import { getCacheStats, getCacheMetrics, invalidateTags, invalidatePattern, purgeAllCache } from "../middleware/cache.js";
 import { getFeatureRedis, getRedis, isRedisConnected, getRedisStatus } from "../lib/redis.js";
 import { logger } from "../lib/logger.js";
 import { addRequestToPool, MissingPerformerError } from "../lib/request-pool.js";
+import { notifyRequestStatusChange } from "../lib/request-notifications.js";
 
 const router: IRouter = Router();
 
@@ -240,23 +240,8 @@ router.patch("/admin/requests/:id/status", ...admin, async (req: Request, res: R
     }
 
     // ── Notify the requester ───────────────────────────────────────────────
-    const statusLabels: Record<string, string> = {
-      approved: "approved ✓",
-      rejected: "rejected ✗",
-      done: "completed ✓",
-      pending: "pending",
-    };
-    const performerName = updated.performer_username ?? "a performer";
-    const newLabel = statusLabels[updated.status] ?? updated.status;
-    const message = `Your request for @${performerName} on ${updated.platform} has been ${newLabel}.`;
-
-    // Notify the requester (respects their prefs; failures are non-critical).
-    await notifyUser({
-      userId: updated.user_id,
-      type: "request_status",
-      message,
-      relatedId: String(updated.id),
-    });
+    // Shared with PATCH /requests/:id/status so the two update paths can't drift.
+    await notifyRequestStatusChange(updated);
 
     res.json(updated);
   } catch (err) {

@@ -82,6 +82,39 @@ export interface PerformerProfile {
   /** @nullable */
   gender?: string | null;
   recordings: Recording[];
+  /** Performers ranked by shared-tag similarity (global, non-personalised). */
+  similar_performers?: SimilarPerformer[];
+  /** @nullable */
+  display_name?: string | null;
+  /**
+   * Profile avatar from the channel catalogue (present when there are no recordings yet).
+   * @nullable
+   */
+  avatar_url?: string | null;
+  /**
+   * Source cam site from the recording pool.
+   * @nullable
+   */
+  site?: string | null;
+  /** Whether the performer is currently live (from the DVR pool). */
+  is_live?: boolean;
+  /** True when the performer is tracked in the recording pool but has no linked recordings yet. */
+  in_pool?: boolean;
+  /**
+   * DVR fleet assignment status when in_pool is true.
+   * @nullable
+   */
+  pool_status?: string | null;
+}
+
+export interface SimilarPerformer {
+  username: string;
+  recording_count: number;
+  shared_tags?: number;
+  /** @nullable */
+  latest_thumbnail?: string | null;
+  /** @nullable */
+  pick_id?: string | null;
 }
 
 export interface TagCount {
@@ -204,6 +237,7 @@ export const ListRecordingsSort = {
   oldest: 'oldest',
   largest: 'largest',
   popular: 'popular',
+  relevant: 'relevant',
 } as const;
 
 export type ListRelatedRecordingsParams = {

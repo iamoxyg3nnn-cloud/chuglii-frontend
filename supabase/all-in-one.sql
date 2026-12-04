@@ -272,6 +272,8 @@ CREATE TABLE IF NOT EXISTS "user_profiles" (
   "bio" text,
   "username" text,
   "email" text,
+  "sound_enabled" boolean NOT NULL DEFAULT true,
+  "vibration_enabled" boolean NOT NULL DEFAULT true,
   "created_at" timestamptz NOT NULL DEFAULT now(),
   "updated_at" timestamptz NOT NULL DEFAULT now()
 );
@@ -2322,103 +2324,118 @@ $function$
 ;
 
 -- ── Function: Notify users when a new upload link makes a recording available ──
+CREATE OR REPLACE FUNCTION public.notification_pref_enabled(p_user_id text, p_type text)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY DEFINER
+SET search_path = ''
+AS $function$
+DECLARE
+  v_enabled boolean;
+  v_has_type_column boolean;
+BEGIN
+  IF p_user_id IS NULL OR p_type IS NULL THEN
+    RETURN true;
+  END IF;
+
+  IF to_regclass('public.user_notification_preferences') IS NULL THEN
+    RETURN true;
+  END IF;
+
+  SELECT exists (
+    SELECT 1 FROM information_schema.columns
+    WHERE table_schema = 'public'
+      AND table_name = 'user_notification_preferences'
+      AND column_name = 'notification_type'
+  ) INTO v_has_type_column;
+
+  IF NOT v_has_type_column THEN
+    RETURN true;
+  END IF;
+
+  SELECT enabled INTO v_enabled
+  FROM public.user_notification_preferences
+  WHERE user_id::text = p_user_id
+    AND notification_type = p_type
+  LIMIT 1;
+
+  RETURN coalesce(v_enabled, true);
+EXCEPTION WHEN others THEN
+  RETURN true;
+END;
+$function$;
+
+REVOKE ALL ON FUNCTION public.notification_pref_enabled(text, text) FROM public;
+GRANT EXECUTE ON FUNCTION public.notification_pref_enabled(text, text) TO service_role;
+
 CREATE OR REPLACE FUNCTION public.notify_requesters_on_upload()
  RETURNS trigger
  LANGUAGE plpgsql
  SECURITY DEFINER
+ SET search_path = ''
 AS $function$
 DECLARE
   v_username text;
 BEGIN
-  -- Get the performer username from the associated recording
-  SELECT r.username INTO v_username
-  FROM public.recordings r
-  WHERE r.id = NEW.recording_id;
+  BEGIN
+    SELECT r.username INTO v_username
+    FROM public.recordings r
+    WHERE r.id = NEW.recording_id;
 
-  -- Skip if recording not found or no username
-  IF v_username IS NULL THEN
-    RETURN NEW;
-  END IF;
+    IF v_username IS NULL THEN
+      RETURN NEW;
+    END IF;
 
-  -- Notify all users with pending or approved requests for this performer,
-  -- but only if they haven't disabled 'recording_available' notifications.
-  -- Uses a NOT EXISTS check to avoid duplicate notifications for the same
-  -- recording (upload_links can have multiple hosts per recording).
-  INSERT INTO public.user_notifications (user_id, type, message, related_id, is_read, created_at)
-  SELECT
-    rq.user_id,
-    'recording_available',
-    'A new recording of @' || rq.performer_username || ' on ' || rq.platform || ' is now available in the archive!',
-    NEW.recording_id::text,
-    false,
-    NOW()
-  FROM public.requests rq
-  LEFT JOIN public.user_notification_preferences unp
-    ON unp.user_id = rq.user_id
-    AND unp.notification_type = 'recording_available'
-  WHERE rq.performer_username IS NOT NULL
-    AND LOWER(rq.performer_username) = LOWER(v_username)
-    AND rq.status IN ('pending', 'approved')
-    AND (unp.enabled IS NULL OR unp.enabled = true)
-    AND NOT EXISTS (
-      SELECT 1 FROM public.user_notifications un
-      WHERE un.user_id = rq.user_id
-        AND un.type = 'recording_available'
-        AND un.related_id = NEW.recording_id::text
-    );
+    INSERT INTO public.user_notifications (user_id, type, message, related_id, is_read, created_at)
+    SELECT
+      rq.user_id,
+      'recording_available',
+      'A new recording of @' || rq.performer_username || ' on ' || rq.platform || ' is now available in the archive!',
+      NEW.recording_id::text,
+      false,
+      NOW()
+    FROM public.requests rq
+    WHERE rq.performer_username IS NOT NULL
+      AND LOWER(rq.performer_username) = LOWER(v_username)
+      AND rq.status IN ('pending', 'approved')
+      AND public.notification_pref_enabled(rq.user_id, 'recording_available')
+      AND NOT EXISTS (
+        SELECT 1 FROM public.user_notifications un
+        WHERE un.user_id = rq.user_id
+          AND un.type = 'recording_available'
+          AND un.related_id = NEW.recording_id::text
+      );
+
+    INSERT INTO public.user_notifications (user_id, type, message, related_id, is_read, created_at)
+    SELECT
+      pf.user_id::text,
+      'recording_available',
+      'New recording available for @' || pf.performer_username || '!',
+      NEW.recording_id::text,
+      false,
+      NOW()
+    FROM public.performer_follows pf
+    WHERE LOWER(pf.performer_username) = LOWER(v_username)
+      AND public.notification_pref_enabled(pf.user_id::text, 'recording_available')
+      AND NOT EXISTS (
+        SELECT 1 FROM public.user_notifications un
+        WHERE un.user_id = pf.user_id::text
+          AND un.type = 'recording_available'
+          AND un.related_id = NEW.recording_id::text
+      );
+  EXCEPTION WHEN others THEN
+    RAISE WARNING 'notify_requesters_on_upload(%): %', NEW.recording_id, sqlerrm;
+  END;
 
   RETURN NEW;
 END;
 $function$;
 
-CREATE OR REPLACE FUNCTION public.notify_requesters_on_upload()
- RETURNS trigger
- LANGUAGE plpgsql
- SECURITY DEFINER
-AS $function$
-DECLARE
-  v_username text;
-BEGIN
-  -- Get the performer username from the associated recording
-  SELECT r.username INTO v_username
-  FROM public.recordings r
-  WHERE r.id = NEW.recording_id;
+REVOKE ALL ON FUNCTION public.notify_requesters_on_upload() FROM public;
+GRANT EXECUTE ON FUNCTION public.notify_requesters_on_upload() TO service_role;
 
-  -- Skip if recording not found or no username
-  IF v_username IS NULL THEN
-    RETURN NEW;
-  END IF;
-
-  -- Notify all users with pending or approved requests for this performer,
-  -- but only if they haven't disabled 'recording_available' notifications.
-  -- Uses a NOT EXISTS check to avoid duplicate notifications for the same
-  -- recording (upload_links can have multiple hosts per recording).
-  INSERT INTO public.user_notifications (user_id, type, message, related_id, is_read, created_at)
-  SELECT
-    rq.user_id,
-    'recording_available',
-    'A new recording of @' || rq.performer_username || ' on ' || rq.platform || ' is now available in the archive!',
-    NEW.recording_id::text,
-    false,
-    NOW()
-  FROM public.requests rq
-  LEFT JOIN public.user_notification_preferences unp
-    ON unp.user_id = rq.user_id
-    AND unp.notification_type = 'recording_available'
-  WHERE rq.performer_username IS NOT NULL
-    AND LOWER(rq.performer_username) = LOWER(v_username)
-    AND rq.status IN ('pending', 'approved')
-    AND (unp.enabled IS NULL OR unp.enabled = true)
-    AND NOT EXISTS (
-      SELECT 1 FROM public.user_notifications un
-      WHERE un.user_id = rq.user_id
-        AND un.type = 'recording_available'
-        AND un.related_id = NEW.recording_id::text
-    );
-
-  RETURN NEW;
-END;
-$function$;
+-- (duplicate definition folded into the fail-safe version above)
 
 DROP TRIGGER IF EXISTS update_channels_updated_at ON public.channels;
 CREATE TRIGGER update_channels_updated_at BEFORE UPDATE ON public.channels

@@ -1,6 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useLocation } from "wouter";
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTrackedMutation } from "@/contexts/SyncStatusContext";
 import { Layout } from "@/components/Layout";
 import { AdBanner } from "@/components/ads/AdBanner";
@@ -9,6 +8,11 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { useAuth } from "@/contexts/AuthContext";
 import { userApi, type UserNotification } from "@/lib/user-api";
 import { useRealtimeNotifications } from "@/hooks/use-realtime-notifications";
+import {
+  useInvalidateNotifications,
+  useNotificationStats,
+  useNotificationsFeed,
+} from "@/hooks/use-notifications-feed";
 import { getNotificationAction } from "@/lib/notification-actions";
 import {
   formatExactTime,
@@ -35,8 +39,6 @@ import {
   WarningCircle,
   X,
 } from "@phosphor-icons/react";
-
-const NOTIF_PAGE_SIZE = 50;
 
 type Filter = "all" | "unread" | NotificationCategory;
 
@@ -69,28 +71,21 @@ const STATUS_LABEL: Record<string, string> = {
 export default function Notifications() {
   const { user, loading } = useAuth();
   const [, setLocation] = useLocation();
-  const queryClient = useQueryClient();
   const [filter, setFilter] = useState<Filter>("all");
   const [search, setSearch] = useState("");
   const [confirmClear, setConfirmClear] = useState(false);
 
   const realtimeStatus = useRealtimeNotifications(user?.id);
+  const interval = realtimeStatus === "live" ? 120_000 : 30_000;
 
-  const { data: stats } = useQuery({
-    queryKey: ["user", "notifications", "stats"],
-    queryFn: () => userApi.getNotificationStats(),
-    enabled: !!user,
-    staleTime: 10_000,
-    refetchInterval: realtimeStatus === "live" ? 120_000 : 30_000,
-    retry: 1,
-  });
+  const { data: stats } = useNotificationStats({ enabled: !!user, refetchInterval: interval });
 
   useEffect(() => {
     if (!loading && !user) setLocation("/login");
   }, [user, loading, setLocation]);
 
   const {
-    data: pages,
+    notifications,
     isLoading,
     isError,
     isFetching,
@@ -99,28 +94,7 @@ export default function Notifications() {
     fetchNextPage,
     dataUpdatedAt,
     refetch,
-  } = useInfiniteQuery({
-    queryKey: ["user", "notifications", "infinite"],
-    queryFn: async ({ pageParam = 0 }) => {
-      const res = await userApi.getNotifications({ limit: NOTIF_PAGE_SIZE, offset: pageParam });
-      return Array.isArray(res) ? res : [];
-    },
-    initialPageParam: 0,
-    getNextPageParam: (lastPage, allPages) => {
-      if (!Array.isArray(lastPage) || lastPage.length < NOTIF_PAGE_SIZE) return undefined;
-      return allPages.length * NOTIF_PAGE_SIZE;
-    },
-    enabled: !!user,
-    staleTime: 10_000,
-    refetchInterval: realtimeStatus === "live" ? 120_000 : 30_000,
-    refetchOnWindowFocus: true,
-    retry: 1,
-  });
-
-  const notifications = useMemo(() => {
-    if (!pages?.pages) return [];
-    return pages.pages.filter(Array.isArray).flat().filter(Boolean) as UserNotification[];
-  }, [pages]);
+  } = useNotificationsFeed({ enabled: !!user, refetchInterval: interval });
 
   const filtered = useMemo(() => {
     const needle = search.trim().toLowerCase();
@@ -136,9 +110,7 @@ export default function Notifications() {
   const groups = useMemo(() => groupNotificationsByDay(filtered), [filtered]);
   const unread = stats?.unread ?? notifications.filter((n) => !n.is_read).length;
 
-  const invalidate = () => {
-    void queryClient.invalidateQueries({ queryKey: ["user", "notifications"] });
-  };
+  const invalidate = useInvalidateNotifications();
 
   const markAll = useTrackedMutation({
     mutationFn: () => userApi.markAllRead(),

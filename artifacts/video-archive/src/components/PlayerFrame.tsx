@@ -127,6 +127,10 @@ export function PlayerFrame({
     retry();
   }, [onNextSource, retry]);
 
+  // `allow` wins over the legacy `allowFullScreen` attribute (React warns when
+  // both are set), so fullscreen is granted through the permissions policy only.
+  const allowWithFullscreen = /\bfullscreen\b/.test(allow) ? allow : `${allow}; fullscreen *`;
+
   return (
     <div className={`relative w-full h-full touch-manipulation ${className}`}>
       <iframe
@@ -136,8 +140,7 @@ export function PlayerFrame({
         title={title || "Video player"}
         referrerPolicy={referrerPolicy}
         sandbox={sandbox}
-        allow={allow}
-        allowFullScreen
+        allow={allowWithFullscreen}
         className="w-full h-full border-none bg-black"
       />
 

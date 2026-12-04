@@ -1,11 +1,12 @@
-import { useState, useRef, useCallback } from "react";
+import { useState, useRef, useCallback, useEffect } from "react";
 import Stepper, { Step } from "@/components/Stepper";
 import { PerformerDetailsCard, PerformerLookupLoading, PerformerLookupNotFound, PerformerLookupError } from "@/components/PerformerDetailsCard";
 import { usePerformerLookup, useCreateRequest, type PerformerLookupResult } from "@/lib/api";
 import { useAuth } from "@/contexts/AuthContext";
 import { toast } from "@/hooks/use-toast";
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from "@/components/ui/dialog";
-import { FilmStrip, Sparkle, CheckCircle, Check } from "@phosphor-icons/react";
+import { ConfirmSubmitRow } from "@/components/ConfirmSubmitRow";
+import { FilmStrip, Sparkle, CheckCircle } from "@phosphor-icons/react";
 
 import { Link } from "wouter";
 import { Button } from "@/components/ui/button";
@@ -59,6 +60,10 @@ function RequestDialogInner({ open, onOpenChange }: RequestDialogProps) {
   const [submitted, setSubmitted] = useState(false);
   const [submissionId, setSubmissionId] = useState<string | null>(null);
   const [alreadyTrackedNotice, setAlreadyTrackedNotice] = useState<string | null>(null);
+  // Bumped on a failed submit so <Stepper> remounts at the current step.
+  // Without it the stepper stays past its last step and renders an empty body,
+  // trapping the user in a dialog with no form and no buttons.
+  const [stepperKey, setStepperKey] = useState(0);
 
   const {
     data: lookupData,
@@ -91,7 +96,20 @@ function RequestDialogInner({ open, onOpenChange }: RequestDialogProps) {
   };
 
   const handleSubmit = useCallback(async () => {
-    if (!platform || !lookupUsername || createRequest.isPending) return;
+    if (createRequest.isPending) return;
+    // Step indicators allow jumping straight to the submit step, so re-check
+    // the prerequisites here. Returning without feedback left the Stepper past
+    // its last step (blank dialog), so send the user back and remount it.
+    if (!platform || !lookupUsername) {
+      toast({
+        title: "Finish the performer check first",
+        description: "Pick a platform and wait for the performer lookup to finish before submitting.",
+        variant: "destructive",
+      });
+      setStep(platform ? 2 : 1);
+      setStepperKey((k) => k + 1);
+      return;
+    }
 
     try {
       const result = await createRequest.mutateAsync({
@@ -125,10 +143,11 @@ function RequestDialogInner({ open, onOpenChange }: RequestDialogProps) {
         }
       }
       toast({ title: "Error", description: message, variant: "destructive" });
+      setStepperKey((k) => k + 1);
     }
   }, [platform, lookupUsername, notes, priority, createRequest]);
 
-  const resetForm = () => {
+  const resetForm = useCallback(() => {
     setSubmitted(false);
     setStep(1);
     setPlatform(null);
@@ -139,11 +158,21 @@ function RequestDialogInner({ open, onOpenChange }: RequestDialogProps) {
     setPriority("normal");
     setSubmissionId(null);
     setAlreadyTrackedNotice(null);
-  };
+    setStepperKey((k) => k + 1);
+  }, []);
+
+  // Start fresh every time the dialog is reopened — previously a successful
+  // submission stayed on the "Request Submitted!" screen forever, so clicking
+  // "Request" again showed the old success message instead of the form.
+  useEffect(() => {
+    if (!open) resetForm();
+  }, [open, resetForm]);
 
   const canNext =
     step === 2 ? usernameInput.trim().length >= 2 :
-    step === 3 ? ((!!lookupData?.exists || !!lookupData?.platform_check_failed) && confirmed && !lookupLoading) :
+    // A definitive "not found" can still be submitted with the confirmation
+    // checkbox (manual review) — an unreachable platform check must not block.
+    step === 3 ? (!!lookupData && confirmed && !lookupLoading) :
     step === 4 ? (!!platform && !!lookupUsername && !createRequest.isPending) :
     true;
 
@@ -210,6 +239,7 @@ function RequestDialogInner({ open, onOpenChange }: RequestDialogProps) {
             </div>
 
             <Stepper
+              key={stepperKey}
               initialStep={step}
               onStepChange={handleStepChange}
               onFinalStepCompleted={handleSubmit}
@@ -348,6 +378,7 @@ function Step2UsernameInput({
             spellCheck={false}
             autoComplete="off"
             autoFocus
+            maxLength={100}
             className="w-full h-9 bg-secondary/80 border border-border/60 focus:border-primary/50 rounded-lg px-3 text-sm outline-none transition-all placeholder:text-muted-foreground/40 pr-8"
           />
           {value && (
@@ -438,24 +469,9 @@ function Step3Confirmation({
                 </p>
               </div>
             </div>
-            <label className="flex items-center gap-2.5 p-3 rounded-lg border border-border/30 bg-secondary/20 cursor-pointer hover:bg-secondary/30 transition-colors select-none">
-              <button
-                type="button"
-                role="checkbox"
-                aria-checked={confirmed}
-                onClick={() => onConfirmedChange(!confirmed)}
-                className={`w-4 h-4 rounded border flex items-center justify-center transition-colors shrink-0 ${
-                  confirmed
-                    ? "bg-primary border-primary text-primary-foreground"
-                    : "border-border/60 bg-secondary"
-                }`}
-              >
-                {confirmed && <Check size={11} weight="bold" />}
-              </button>
-              <span className="text-[11px] text-foreground leading-tight">
-                I confirm this is the performer I want recorded
-              </span>
-            </label>
+            <ConfirmSubmitRow checked={confirmed} onChange={onConfirmedChange}>
+              I confirm this is the performer I want recorded
+            </ConfirmSubmitRow>
           </>
         ) : (
           <>
@@ -464,8 +480,11 @@ function Step3Confirmation({
               username={lookupUsername}
               onRetry={() => {}} // handled by Stepper back button
             />
-            <p className="text-center text-[11px] text-muted-foreground">
-              Click <span className="text-primary">Back</span> to try a different username
+            <ConfirmSubmitRow checked={confirmed} onChange={onConfirmedChange}>
+              I checked the profile — this performer exists. Submit for manual review.
+            </ConfirmSubmitRow>
+            <p className="text-center text-[10px] text-muted-foreground/50">
+              The platform check can fail for private, geoblocked or hidden rooms.
             </p>
           </>
         )}
@@ -486,24 +505,9 @@ function Step3Confirmation({
         </div>
       )}
 
-      <label className="flex items-center gap-2.5 p-3 rounded-lg border border-border/30 bg-secondary/20 cursor-pointer hover:bg-secondary/30 transition-colors select-none">
-        <button
-          type="button"
-          role="checkbox"
-          aria-checked={confirmed}
-          onClick={() => onConfirmedChange(!confirmed)}
-          className={`w-4 h-4 rounded border flex items-center justify-center transition-colors shrink-0 ${
-            confirmed
-              ? "bg-primary border-primary text-primary-foreground"
-              : "border-border/60 bg-secondary"
-          }`}
-        >
-          {confirmed && <Check size={11} weight="bold" />}
-        </button>
-        <span className="text-[11px] text-foreground leading-tight">
-          I confirm this is the performer I want recorded
-        </span>
-      </label>
+      <ConfirmSubmitRow checked={confirmed} onChange={onConfirmedChange}>
+        I confirm this is the performer I want recorded
+      </ConfirmSubmitRow>
     </div>
   );
 }
@@ -544,6 +548,7 @@ function Step4Submit({
           onChange={(e) => onNotesChange(e.target.value)}
           placeholder="Any specific details about this request..."
           rows={2}
+          maxLength={1000}
           className="w-full bg-secondary border border-border/60 focus:border-primary/50 rounded-lg px-3 py-1.5 text-sm outline-none transition-all placeholder:text-muted-foreground/40 resize-none"
         />
       </div>
@@ -556,6 +561,8 @@ function Step4Submit({
           {(["low", "normal", "high"] as const).map((p) => (
             <button
               key={p}
+              type="button"
+              aria-pressed={priority === p}
               onClick={() => onPriorityChange(p)}
               className={`flex-1 h-7 text-[11px] font-medium rounded-lg border transition-colors ${
                 priority === p

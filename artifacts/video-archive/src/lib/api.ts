@@ -1,5 +1,4 @@
 import { useQuery, useMutation, useQueryClient, keepPreviousData } from "@tanstack/react-query";
-import { useRef } from "react";
 import { QUERY_PRESETS } from "./query-client";
 import { getSupabase } from "./supabase";
 
@@ -68,7 +67,7 @@ export interface SiteStats {
   newest_recording?: string | null;
 }
 
-export type ListRecordingsSort = "newest" | "oldest" | "largest" | "popular";
+export type ListRecordingsSort = "newest" | "oldest" | "largest" | "popular" | "relevant";
 
 export interface ListRecordingsParams {
   page?: number;
@@ -156,18 +155,25 @@ async function fetchApiUncached<T>(
   }
 }
 
+export type RecommendationMode = "blend" | "trending" | "fresh";
+
 export function useListRecommendations(
-  params: { page?: number; limit?: number; exclude?: string } = {},
+  params: { page?: number; limit?: number; exclude?: string; mode?: RecommendationMode; id?: string } = {},
   queryOptions?: { enabled?: boolean; placeholderData?: unknown; staleTime?: number },
 ) {
-  // Stable per-mount seed — changes on page reload, busts React Query cache
-  const seed = useRef(Date.now());
-
   const searchParams = new URLSearchParams();
   Object.entries(params).forEach(([key, value]) => {
     if (value !== undefined && value !== "") searchParams.set(key, value.toString());
   });
-  searchParams.set("_t", String(seed.current));
+  // Normalise the exclude list so two sessions with the same recently-watched
+  // set share one edge-cache entry (the URL is the cache key).
+  if (params.exclude) {
+    const ids = [...new Set(params.exclude.split(",").map((id) => id.trim()).filter(Boolean))]
+      .sort()
+      .slice(0, 40);
+    if (ids.length) searchParams.set("exclude", ids.join(","));
+    else searchParams.delete("exclude");
+  }
 
   return useQuery({
     queryKey: ["recommendations", searchParams.toString()],
@@ -405,6 +411,10 @@ export function useCreateRequest() {
       });
     },
     onSuccess: () => {
+      // The user's own list lives under ["my-requests"]; invalidating only
+      // ["requests"] left My Requests / Profile showing stale data until a
+      // manual reload. Cover both keys (the admin panel refetches its own).
+      queryClient.invalidateQueries({ queryKey: ["my-requests"] });
       queryClient.invalidateQueries({ queryKey: ["requests"] });
     },
   });

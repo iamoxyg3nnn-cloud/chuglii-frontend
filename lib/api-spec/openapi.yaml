@@ -65,7 +65,7 @@ paths:
           schema: { type: string }
         - name: sort
           in: query
-          schema: { type: string, enum: [newest, oldest, largest, popular] }
+          schema: { type: string, enum: [newest, oldest, largest, popular, relevant] }
       responses:
         "200":
           description: Paginated recordings list
@@ -514,6 +514,44 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Recording"
+        similar_performers:
+          type: array
+          description: Performers ranked by shared-tag similarity (global, non-personalised).
+          items:
+            $ref: "#/components/schemas/SimilarPerformer"
+        display_name:
+          type: ["string", "null"]
+          description: Public display name from the channel catalogue.
+        avatar_url:
+          type: ["string", "null"]
+          description: Profile avatar from the channel catalogue (present when there are no recordings yet).
+        site:
+          type: ["string", "null"]
+          description: Source cam site from the recording pool.
+        is_live:
+          type: boolean
+          description: Whether the performer is currently live (from the DVR pool).
+        in_pool:
+          type: boolean
+          description: True when the performer is tracked in the recording pool but has no linked recordings yet.
+        pool_status:
+          type: ["string", "null"]
+          description: DVR fleet assignment status when in_pool is true.
+
+    SimilarPerformer:
+      type: object
+      required: [username, recording_count]
+      properties:
+        username:
+          type: string
+        recording_count:
+          type: integer
+        shared_tags:
+          type: integer
+        latest_thumbnail:
+          type: ["string", "null"]
+        pick_id:
+          type: ["string", "null"]
 
     TagCount:
       type: object

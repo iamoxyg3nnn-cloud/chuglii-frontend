@@ -19,6 +19,7 @@ detail pages indexable.
 ## Sitemap policy
 
 - Core public landing pages are always listed.
+- sitemap-cam.xml (child of sitemap.xml) lists the adult-cam archive: /, /browse, /performers, /tags, /premium, /playlists, /content-removal, every linked_recordings /video/:id, every performer /performers/:username, and /browse?tags=... landings. No leak / scraper (scraper_*, sitemap-leaks.xml, /leak/*) entries are added here; those sitemaps are separate and unchanged.
 - Recording and performer detail URLs are listed by default.
 - Tag landing pages enter the sitemap when a tag has at least one catalogue
   entry.
@@ -49,3 +50,4 @@ intake record is not itself a finding or automatic removal.
 4. Confirm public pages return `index, follow` and appear in the sitemap.
 5. Review crawled-not-indexed pages, canonical mismatches, 404s and soft 404s
    after Google recrawls the changed routes.
+

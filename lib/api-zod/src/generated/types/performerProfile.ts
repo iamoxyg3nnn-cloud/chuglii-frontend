@@ -13,4 +13,15 @@ export interface PerformerProfile {
   /** @nullable */
   gender?: string | null;
   recordings: Recording[];
+  /** @nullable */
+  display_name?: string | null;
+  /** @nullable */
+  avatar_url?: string | null;
+  /** @nullable */
+  site?: string | null;
+  is_live?: boolean;
+  /** True when the performer is tracked in the recording pool but has no linked recordings yet. */
+  in_pool?: boolean;
+  /** @nullable */
+  pool_status?: string | null;
 }

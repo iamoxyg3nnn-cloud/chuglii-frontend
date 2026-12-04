@@ -1,4 +1,9 @@
 import type { UserNotification } from "@/lib/user-api";
+import {
+  NOTIFICATION_TYPE_COPY,
+  isNotificationType,
+  type NotificationType,
+} from "@/lib/notification-types";
 
 export type NotificationTone = "info" | "success" | "attention";
 export type NotificationCategory = "request" | "recording" | "system";
@@ -19,32 +24,25 @@ const FALLBACK: NotificationMeta = {
   category: "system",
 };
 
-const META: Record<string, NotificationMeta> = {
-  request_submitted: {
-    label: "Request submitted",
-    shortLabel: "Request",
-    description: "Your recording request was received.",
-    tone: "info",
-    category: "request",
-  },
-  request_status: {
-    label: "Request update",
-    shortLabel: "Request",
-    description: "The status of one of your requests changed.",
-    tone: "success",
-    category: "request",
-  },
-  recording_available: {
-    label: "Recording available",
-    shortLabel: "Recording",
-    description: "A new recording matches one of your requests.",
-    tone: "success",
-    category: "recording",
-  },
+// Labels/descriptions live in notification-types.ts (shared with the Settings
+// page); only presentation tone/category belong here.
+const PRESENTATION: Record<NotificationType, { tone: NotificationTone; category: NotificationCategory }> = {
+  request_submitted: { tone: "info", category: "request" },
+  request_status: { tone: "success", category: "request" },
+  recording_available: { tone: "success", category: "recording" },
 };
 
 export function getNotificationMeta(type: string | undefined): NotificationMeta {
-  return (type && META[type]) || FALLBACK;
+  if (!isNotificationType(type)) return FALLBACK;
+  const copy = NOTIFICATION_TYPE_COPY[type];
+  const presentation = PRESENTATION[type];
+  return {
+    label: copy.label,
+    shortLabel: copy.shortLabel,
+    description: copy.description,
+    tone: presentation.tone,
+    category: presentation.category,
+  };
 }
 
 export interface NotificationDayGroup {

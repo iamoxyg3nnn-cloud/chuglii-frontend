@@ -3,15 +3,26 @@ import { supabase } from "../lib/supabase.js";
 import { notifyUser } from "../lib/notify.js";
 import { logger } from "../lib/logger.js";
 import { addRequestToPool, MissingPerformerError } from "../lib/request-pool.js";
+import { notifyRequestStatusChange } from "../lib/request-notifications.js";
 import { invalidateOnSuccess } from "../middleware/cache.js";
 import { requireAuth } from "../middleware/auth.js";
 import { requireRole } from "../middleware/requireRole.js";
+import { escapeLikePattern } from "../lib/sql-like.js";
 
 const router = Router();
 
 const admin = requireRole("admin");
 
 const REQUEST_COLS = "id,user_id,platform,performer_username,stream_link,notes,priority,status,created_at";
+
+/**
+ * Performer usernames end up in profile URLs and are compared with ILIKE, so
+ * they must be limited to the same charset the lookup endpoint accepts.
+ * Without this, a username like `ab%cd` or `a_b` becomes a wildcard pattern in
+ * the archive / DVR-fleet duplicate checks and can match an unrelated performer
+ * (falsely rejecting the request, or attaching it to the wrong channel).
+ */
+const USERNAME_RE = /^[a-zA-Z0-9_.-]{1,100}$/;
 
 router.get("/requests", requireAuth, async (req, res) => {
   try {
@@ -65,6 +76,12 @@ router.post("/requests", requireAuth, async (req, res) => {
       res.status(400).json({ error: "performer_username must be a string up to 100 characters" });
       return;
     }
+    if (!USERNAME_RE.test(performer_username.trim())) {
+      res.status(400).json({
+        error: "performer_username may only contain letters, numbers, underscores, periods, or hyphens",
+      });
+      return;
+    }
   }
 
   if (notes !== undefined && notes !== null && notes !== "") {
@@ -93,7 +110,7 @@ router.post("/requests", requireAuth, async (req, res) => {
       const { count, error } = await supabase
         .from("recordings_with_links")
         .select("id", { count: "exact", head: true })
-        .ilike("username", cleanUsername)
+        .ilike("username", escapeLikePattern(cleanUsername))
         .not("links", "is", "null");
 
       if (error) throw error;
@@ -119,7 +136,7 @@ router.post("/requests", requireAuth, async (req, res) => {
       const { data: assignment } = await supabase
         .from("channel_assignments")
         .select("assigned_node, status")
-        .ilike("username", cleanUsername)
+        .ilike("username", escapeLikePattern(cleanUsername))
         .eq("site", platform)
         .maybeSingle();
 
@@ -231,7 +248,7 @@ async function findDuplicate(
     .eq("platform", platform);
 
   if (performerUsername) {
-    query = query.ilike("performer_username", performerUsername);
+    query = query.ilike("performer_username", escapeLikePattern(performerUsername));
   } else {
     query = query.or("performer_username.is.null,performer_username.eq.");
   }
@@ -326,6 +343,10 @@ router.patch("/requests/:id/status", ...admin, invalidateOnSuccess(["performers"
         logger.error({ err: poolErr, requestId: id }, "Failed to auto-add approved performer to recording pool");
       }
     }
+
+    // Notify the requester — shared helper so this path and the admin path
+    // cannot drift (this route used to change status silently).
+    await notifyRequestStatusChange(data);
 
     res.json(data);
   } catch {

@@ -3,7 +3,13 @@ import { requireAuth } from "../middleware/auth.js";
 import { createAuthClient, supabase } from "../lib/supabase.js";
 import { rateLimit } from "../middleware/rate-limit.js";
 import { normalizeLoginUsername } from "../lib/username-auth.js";
-import { NOTIFICATION_TYPES } from "../lib/notify.js";
+import { NOTIFICATION_TYPES } from "../lib/notification-types.js";
+import {
+  readNotificationPrefs,
+  saveNotificationPrefs,
+  readSoundPrefs,
+  saveSoundPrefs,
+} from "../lib/notification-prefs.js";
 
 const router = Router();
 
@@ -1263,13 +1269,25 @@ router.put("/user/notifications/read-all", async (req, res) => {
   }
 });
 
-router.put("/user/notifications/read-batch", async (req, res) => {
+router.put("/user/notifications/read-batch", rateLimit({ bucket: "write", limit: 120, burstLimit: 40 }), async (req, res) => {
   try {
     const userId = req.user!.id;
-    const { ids } = req.body as { ids?: number[] };
 
+    const { ids } = req.body as { ids?: unknown };
+
+    // Only accept a bounded list of positive integers; the previous version
+    // forwarded arbitrary JSON straight into a PostgREST `in.(...)` filter.
     if (!Array.isArray(ids) || ids.length === 0) {
       res.status(400).json({ error: "ids array required" });
+      return;
+    }
+    if (ids.length > 500) {
+      res.status(400).json({ error: "too many ids (max 500)" });
+      return;
+    }
+    const numericIds = [...new Set(ids)];
+    if (numericIds.some((id) => !Number.isSafeInteger(Number(id)) || Number(id) <= 0)) {
+      res.status(400).json({ error: "ids must be positive integers" });
       return;
     }
 
@@ -1277,7 +1295,7 @@ router.put("/user/notifications/read-batch", async (req, res) => {
       .from("user_notifications")
       .update({ is_read: true })
       .eq("user_id", userId)
-      .in("id", ids);
+      .in("id", numericIds.map((id) => Number(id)));
 
     if (error) {
       req.log.error({ err: error }, "Supabase error marking notifications read (batch)");
@@ -1317,22 +1335,8 @@ router.put("/user/notifications/:id/read", async (req, res) => {
 router.get("/user/sound-preferences", async (req, res) => {
   try {
     const userId = req.user!.id;
-    const { data, error } = await req.supabase!
-      .from("user_profiles")
-      .select("sound_enabled, vibration_enabled")
-      .eq("user_id", userId)
-      .single();
-
-    if (error && error.code !== "PGRST116") {
-      req.log.error({ err: error }, "Supabase error fetching sound preferences");
-      res.status(500).json({ error: "Internal server error" });
-      return;
-    }
-
-    res.json({
-      sound_enabled: data?.sound_enabled ?? true,
-      vibration_enabled: data?.vibration_enabled ?? true,
-    });
+    const prefs = await readSoundPrefs(userId, req.user!.user_metadata);
+    res.json(prefs);
   } catch (err) {
     req.log.error({ err }, "GET /user/sound-preferences unexpected error");
     res.status(500).json({ error: "Internal server error" });
@@ -1347,17 +1351,17 @@ router.put("/user/sound-preferences", async (req, res) => {
       vibration_enabled?: boolean;
     };
 
-    const updates: Record<string, unknown> = { updated_at: new Date().toISOString() };
-    if (sound_enabled !== undefined) updates.sound_enabled = sound_enabled;
-    if (vibration_enabled !== undefined) updates.vibration_enabled = vibration_enabled;
+    const patch: { sound_enabled?: boolean; vibration_enabled?: boolean } = {};
+    if (typeof sound_enabled === "boolean") patch.sound_enabled = sound_enabled;
+    if (typeof vibration_enabled === "boolean") patch.vibration_enabled = vibration_enabled;
+    if (!Object.keys(patch).length) {
+      res.json({ ok: true });
+      return;
+    }
 
-    const { error } = await req.supabase!
-      .from("user_profiles")
-      .upsert({ user_id: userId, ...updates });
-
-    if (error) {
-      req.log.error({ err: error }, "Supabase error updating sound preferences");
-      res.status(500).json({ error: "Internal server error" });
+    const saved = await saveSoundPrefs(userId, patch);
+    if (!saved) {
+      res.status(500).json({ error: "Could not save sound preferences" });
       return;
     }
 
@@ -1373,35 +1377,17 @@ router.put("/user/sound-preferences", async (req, res) => {
 router.get("/user/notification-preferences", async (req, res) => {
   try {
     const userId = req.user!.id;
-    const { data, error } = await req.supabase!
-      .from("user_notification_preferences")
-      .select("notification_type, enabled, email_enabled")
-      .eq("user_id", userId);
-
-    if (error) {
-      req.log.error({ err: error }, "Supabase error fetching notification preferences");
-      res.status(500).json({ error: "Internal server error" });
-      return;
-    }
-
-    // Merge with defaults: any type not in DB is enabled (in-app) and disabled (email) by default
-    const enabledMap = new Map<string, boolean>();
-    const emailMap = new Map<string, boolean>();
-    for (const t of NOTIFICATION_TYPES) {
-      enabledMap.set(t, true);
-      emailMap.set(t, false);
-    }
-    for (const row of data ?? []) {
-      enabledMap.set(row.notification_type, row.enabled);
-      emailMap.set(row.notification_type, row.email_enabled ?? false);
-    }
+    const { prefs } = await readNotificationPrefs(
+      userId,
+      req.user!.user_metadata?.notification_preferences,
+    );
 
     res.json(
       NOTIFICATION_TYPES.map((type) => ({
         type,
-        enabled: enabledMap.get(type) ?? true,
-        email_enabled: emailMap.get(type) ?? false,
-      }))
+        enabled: prefs[type].enabled,
+        email_enabled: prefs[type].email_enabled,
+      })),
     );
   } catch (err) {
     req.log.error({ err }, "GET /user/notification-preferences unexpected error");
@@ -1416,37 +1402,36 @@ router.put("/user/notification-preferences", async (req, res) => {
       preferences: { type: string; enabled: boolean; email_enabled?: boolean }[];
     };
 
-    if (!Array.isArray(preferences)) {
+    if (!Array.isArray(preferences) || preferences.length === 0) {
       res.status(400).json({ error: "preferences array required" });
+      return;
+    }
+    if (preferences.length > NOTIFICATION_TYPES.length) {
+      res.status(400).json({ error: "too many preferences" });
       return;
     }
 
     // Validate types
     for (const p of preferences) {
-      if (!(NOTIFICATION_TYPES as readonly string[]).includes(p.type)) {
-        res.status(400).json({ error: `Invalid notification type: ${p.type}` });
+      if (!p || !(NOTIFICATION_TYPES as readonly string[]).includes(p.type)) {
+        res.status(400).json({ error: `Invalid notification type: ${p?.type ?? "unknown"}` });
         return;
       }
     }
 
-    // Upsert each preference
+    const updates: Record<string, { enabled: boolean; email_enabled: boolean }> = {};
     for (const p of preferences) {
-      const { error } = await req.supabase!.from("user_notification_preferences").upsert(
-        {
-          user_id: userId,
-          notification_type: p.type,
-          enabled: p.enabled,
-          email_enabled: p.email_enabled ?? false,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: "user_id, notification_type" }
-      );
+      updates[p.type] = {
+        enabled: p.enabled !== false,
+        email_enabled: p.email_enabled === true,
+      };
+    }
 
-      if (error) {
-        req.log.error({ err: error }, "Supabase error upserting notification preference");
-        res.status(500).json({ error: "Internal server error" });
-        return;
-      }
+    const result = await saveNotificationPrefs(userId, updates);
+    if (!result.wroteTable && !result.wroteMetadata) {
+      req.log.error({ userId }, "notification preferences could not be persisted anywhere");
+      res.status(500).json({ error: "Could not save notification preferences" });
+      return;
     }
 
     res.json({ ok: true });

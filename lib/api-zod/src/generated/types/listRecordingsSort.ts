@@ -14,4 +14,5 @@ export const ListRecordingsSort = {
   oldest: 'oldest',
   largest: 'largest',
   popular: 'popular',
+  relevant: 'relevant',
 } as const;

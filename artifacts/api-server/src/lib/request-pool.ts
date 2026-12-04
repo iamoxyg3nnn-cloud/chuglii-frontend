@@ -76,8 +76,9 @@ export function normalizePerformerUsername(value: string | null | undefined): st
 /**
  * Pull a username out of a Chaturbate/Stripchat profile URL. Handles the
  * shapes admins paste in practice:
- *   https://chaturbate.com/alice/
- *   https://www.chaturbate.com/alice/?tour=abc
+ *   https://cb.xxx/alice/
+ *   https://www.cb.xxx/alice/?tour=abc
+ *   https://chaturbate.com/alice/            (old-domain links still exist)
  *   https://stripchat.com/cam/alice
  *   https://stripchat.com/alice?utm_source=...
  *   stripchat.com/#/alice
@@ -111,7 +112,7 @@ export function usernameFromStreamLink(link: string | null | undefined): string 
     // Fall through to the regex below for malformed URLs.
   }
 
-  const match = raw.match(/(?:chaturbate\.com|stripchat\.com)\/(?:cam\/)?([^/?#]+)/i);
+  const match = raw.match(/(?:chaturbate\.com|cb\.xxx|stripchat\.com)\/(?:cam\/)?([^/?#]+)/i);
   return match ? normalizePerformerUsername(match[1]) : "";
 }
 

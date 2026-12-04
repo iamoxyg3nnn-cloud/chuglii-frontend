@@ -32,6 +32,16 @@ function playNotificationSound() {
   const ctx = getAudioContext();
   if (!ctx) return;
 
+  // Chrome/Safari keep the context suspended until a user gesture. A chime
+  // scheduled before that is silently dropped (and the old code never asked
+  // anyone to unlock it), so skip rather than schedule into a suspended graph.
+  // resume() is async, so the context can't be "running" by the time this
+  // function continues — ask for the unlock and let the next call chime.
+  if (ctx.state !== "running") {
+    void ctx.resume().catch(() => {});
+    return;
+  }
+
   try {
     const gain = ctx.createGain();
     gain.connect(ctx.destination);
@@ -64,6 +74,39 @@ function vibrate() {
   }
 }
 
+let unlockBound = false;
+
+/**
+ * Unlock the shared AudioContext on the first user gesture.
+ * Autoplay policy keeps it suspended until then, which is why the very first
+ * chime after a page load used to be silently dropped. Bound once, with
+ * capture + once so the listener disappears after it fires.
+ */
+export function unlockNotificationAudio(): void {
+  try {
+    const ctx = getAudioContext();
+    if (ctx && ctx.state !== "running") void ctx.resume().catch(() => {});
+  } catch {
+    // Web Audio API unavailable - fail quietly.
+  }
+
+  if (unlockBound || typeof window === "undefined") return;
+  unlockBound = true;
+
+  const unlock = () => {
+    try {
+      const ctx = getAudioContext();
+      if (ctx && ctx.state !== "running") void ctx.resume().catch(() => {});
+    } catch {
+      // ignore
+    }
+  };
+
+  for (const eventName of ["pointerdown", "keydown", "touchstart"] as const) {
+    window.addEventListener(eventName, unlock, { once: true, capture: true });
+  }
+}
+
 /**
  * Fires feedback for notifications whose IDs are newer than the last seen ID.
  * Using notification identity instead of the unread count prevents false
@@ -77,6 +120,11 @@ export function useNotificationSound(
 ) {
   const lastSeenIdRef = useRef<number | null>(null);
   const resetKeyRef = useRef<string | null | undefined>(opts?.resetKey);
+
+  // Unlock audio on the first gesture so the first arrival is actually heard.
+  useEffect(() => {
+    unlockNotificationAudio();
+  }, []);
 
   useEffect(() => {
     if (resetKeyRef.current !== opts?.resetKey) {

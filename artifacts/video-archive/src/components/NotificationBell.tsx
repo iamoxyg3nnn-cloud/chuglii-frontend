@@ -1,11 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "wouter";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTrackedMutation } from "@/contexts/SyncStatusContext";
 import { useAuth } from "@/contexts/AuthContext";
 import { userApi, type UserNotification } from "@/lib/user-api";
 import { useRealtimeNotifications } from "@/hooks/use-realtime-notifications";
 import { useNotificationSound } from "@/hooks/use-notification-sound";
+import {
+  useInvalidateNotifications,
+  useNotificationStats,
+  useNotificationsFeed,
+} from "@/hooks/use-notifications-feed";
 import { getNotificationAction } from "@/lib/notification-actions";
 import {
   getNotificationMeta,
@@ -58,18 +62,13 @@ export function NotificationBell() {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const bellRef = useRef<HTMLButtonElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
-  const queryClient = useQueryClient();
+  const [announcement, setAnnouncement] = useState("");
+  const invalidate = useInvalidateNotifications();
 
   const realtimeStatus = useRealtimeNotifications(user?.id);
+  const interval = realtimeStatus === "live" ? 120_000 : 30_000;
 
-  const { data: stats } = useQuery({
-    queryKey: ["user", "notifications", "stats"],
-    queryFn: () => userApi.getNotificationStats(),
-    enabled: !!user,
-    staleTime: 10_000,
-    refetchInterval: realtimeStatus === "live" ? 120_000 : 30_000,
-    retry: 1,
-  });
+  const { data: stats } = useNotificationStats({ enabled: !!user, refetchInterval: interval });
 
   useEffect(() => {
     if (!user) return;
@@ -85,26 +84,21 @@ export function NotificationBell() {
   }, [user?.id]);
 
   const {
-    data: notifications = [],
+    notifications,
     isLoading,
     isError,
     isFetching,
     refetch,
-  } = useQuery({
-    queryKey: ["user", "notifications"],
-    queryFn: () => userApi.getNotifications({ limit: 50 }),
-    enabled: !!user,
-    staleTime: 10_000,
-    // Realtime is the primary channel. Polling remains as a safety net only.
-    refetchInterval: realtimeStatus === "live" ? 120_000 : 30_000,
-    refetchOnWindowFocus: true,
-    retry: 1,
-  });
+  } = useNotificationsFeed({ enabled: !!user, refetchInterval: interval });
 
   const onNewNotification = useCallback((n: { message?: string; type?: string }, count: number) => {
     const label = getNotificationMeta(n.type).shortLabel;
+    const title = count > 1 ? `${count} new notifications` : `New ${label.toLowerCase()}`;
+    // Screen readers do not hear the (aria-hidden) badge change, so announce
+    // arrivals through a polite live region as well as the visual toast.
+    setAnnouncement(`${title}. ${n.message || "A new notification arrived."}`);
     toast({
-      title: count > 1 ? `${count} new notifications` : `New ${label.toLowerCase()}`,
+      title,
       description: n.message || "A new notification arrived.",
       duration: 5000,
     });
@@ -115,10 +109,6 @@ export function NotificationBell() {
     vibration: soundOpts.vibration,
     resetKey: user?.id ?? null,
   });
-
-  const invalidate = useCallback(() => {
-    void queryClient.invalidateQueries({ queryKey: ["user", "notifications"] });
-  }, [queryClient]);
 
   const markAllRead = useTrackedMutation({
     mutationFn: () => userApi.markAllRead(),
@@ -158,6 +148,29 @@ export function NotificationBell() {
       if (event.key === "Escape") {
         setOpen(false);
         bellRef.current?.focus();
+        return;
+      }
+      if (event.key !== "Tab" || !panelRef.current) return;
+
+      // Keep focus inside the dialog: without this, Tab walks out to the page
+      // behind an open popover.
+      const focusables = Array.from(
+        panelRef.current.querySelectorAll<HTMLElement>(
+          'a[href], button:not([disabled]), input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+        ),
+      ).filter((el) => el.offsetParent !== null);
+      if (focusables.length === 0) return;
+
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active = document.activeElement as HTMLElement | null;
+
+      if (event.shiftKey && (active === first || active === panelRef.current)) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && active === last) {
+        event.preventDefault();
+        first.focus();
       }
     };
     document.addEventListener("keydown", onKeyDown);
@@ -177,6 +190,9 @@ export function NotificationBell() {
 
   return (
     <div ref={wrapperRef} className="relative">
+      <p className="sr-only" role="status" aria-live="polite">
+        {announcement}
+      </p>
       <button
         ref={bellRef}
         type="button"

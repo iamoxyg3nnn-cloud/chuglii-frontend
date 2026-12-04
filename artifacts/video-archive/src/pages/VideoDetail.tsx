@@ -10,6 +10,8 @@ import {
   getListRelatedRecordingsQueryKey,
   getGetReactionsQueryKey,
   getRecording,
+  listRelatedRecordings,
+  type ListRelatedRecordingsParams,
 } from "@workspace/api-client-react";
 import { Layout } from "@/components/Layout";
 import { CommentSection } from "@/components/CommentSection";
@@ -163,10 +165,25 @@ export default function VideoDetail() {
     if (id) trackActivity("recording_view", { meta: { recording_id: id } });
   }, [id]);
 
-  const { data: related, isLoading: relatedLoading } = useListRelatedRecordings(
+  const { data: related } = useListRelatedRecordings(
     { id: id || "", limit: 12 },
     { query: { enabled: !!id, queryKey: getListRelatedRecordingsQueryKey({ id: id || "", limit: 12 }) } },
   );
+
+  // "More from performer": ALL other videos by the SAME performer (newest first),
+  // not a slice of the mixed `related` pool and not capped at 2. `related` above
+  // is kept for autoplay + recommendation-rail de-duping.
+  const { data: samePerformer, isLoading: samePerformerLoading } = useQuery({
+    queryKey: ["recordings", "related-same-performer", id || "", video?.username || ""],
+    queryFn: () =>
+      listRelatedRecordings({
+        id: id || "",
+        limit: 24,
+        username: video?.username || "",
+        same_performer: true,
+      } as unknown as ListRelatedRecordingsParams),
+    enabled: !!id && !!video?.username,
+  });
 
   const {
     data: recData,
@@ -174,7 +191,9 @@ export default function VideoDetail() {
     isFetching: recFetching,
     isError: recError,
   } = useListRecommendations(
-    { page: recPage, limit: REC_PAGE_SIZE, exclude: id },
+    // Per-video "More like this": `id` lets the ranker exclude self + add
+    // per-video similarity (migration 029); `exclude` also drops current id.
+    { page: recPage, limit: REC_PAGE_SIZE, exclude: id, id: id || "" },
     { enabled: !!id, placeholderData: keepPreviousData, staleTime: 30_000 },
   );
 
@@ -191,6 +210,13 @@ export default function VideoDetail() {
   }, [video, id, related, recData?.data]);
 
   const effectiveNext = nextInQueue ?? nextRecommended;
+
+  // The bottom rail must not repeat the "related" column above it (or the
+  // video being watched), so it is filtered client-side after ranking.
+  const recommendationRail = useMemo(() => {
+    const relatedIds = new Set((related ?? []).map((r) => r.id));
+    return (recData?.data ?? []).filter((r) => r.id !== id && !relatedIds.has(r.id));
+  }, [recData?.data, related, id]);
 
   const effectiveDuration = useMemo(() => {
     if (typeof video?.duration === "number" && video.duration > 0) {
@@ -808,7 +834,6 @@ export default function VideoDetail() {
                       src={currentServer.src}
                       className="w-full h-full border-0"
                       allow="autoplay *; fullscreen *; picture-in-picture *; encrypted-media *; accelerometer *; gyroscope *; display-capture *; screen-wake-lock *; clipboard-write *"
-                      allowFullScreen
                       referrerPolicy={iframeReferrerPolicy(currentServer.src)}
                       title={video.room_title || video.filename}
                     />
@@ -1307,7 +1332,7 @@ export default function VideoDetail() {
               </p>
             </div>
 
-            {relatedLoading ? (
+            {samePerformerLoading ? (
               <div className="space-y-4">
                 {Array.from({ length: 6 }).map((_, i) => (
                   <div key={i} className="flex gap-3">
@@ -1319,10 +1344,10 @@ export default function VideoDetail() {
                   </div>
                 ))}
               </div>
-            ) : related && related.filter((r) => r.id !== id && r.username === video?.username).length > 0 ? (
+            ) : samePerformer && samePerformer.filter((r) => r.id !== id).length > 0 ? (
               <div className="space-y-3">
-                {related
-                  .filter((r) => r.id !== id && r.username === video?.username)
+                {samePerformer
+                  .filter((r) => r.id !== id)
                   .map((rec, i) => (
                     <Link key={rec.id} href={`/video/${rec.id}`} className="group flex gap-3 rounded-lg outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-2 focus-visible:ring-offset-background">
                       <div className="w-28 aspect-video shrink-0 overflow-hidden bg-secondary rounded-lg border border-border/40 relative">
@@ -1392,7 +1417,7 @@ export default function VideoDetail() {
                 Recommendations
               </h2>
               <p className="text-[11px] text-muted-foreground/60">
-                {user ? "Based on your watch history" : "More like this"}
+                {user ? "Ranked by similarity, freshness and quality" : "More like this"}
               </p>
             </div>
 
@@ -1408,14 +1433,12 @@ export default function VideoDetail() {
               </div>
             ) : recError ? (
               <p className="text-xs text-destructive/60">Could not load recommendations.</p>
-            ) : recData && recData.data.filter((r) => r.id !== id).length > 0 ? (
+            ) : recData && recommendationRail.length > 0 ? (
               <>
                 <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 gap-3">
-                  {recData.data
-                    .filter((r) => r.id !== id)
-                    .map((rec) => (
-                      <VideoCard key={rec.id} recording={rec} isWatched={recentlyWatched.has(rec.id)} showAdd />
-                    ))}
+                  {recommendationRail.map((rec) => (
+                    <VideoCard key={rec.id} recording={rec} isWatched={recentlyWatched.has(rec.id)} showAdd />
+                  ))}
                 </div>
 
                 {recData.totalPages > 1 && (

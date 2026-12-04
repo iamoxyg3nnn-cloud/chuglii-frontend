@@ -54,10 +54,11 @@ import { useSearchSuggestions, useListPerformers } from "@/lib/api";
 import { clearRecentSearches, readRecentSearches, rememberRecentSearch } from "@/lib/recent-searches";
 
 const SORT_LABELS: Record<ListRecordingsSort, string> = {
+  relevant: "Best match",
   newest: "Newest",
+  popular: "Most viewed",
   oldest: "Oldest",
   largest: "Largest",
-  popular: "Most viewed",
 };
 
 const ITEMS_PER_PAGE = isConnectionConstrained() ? 12 : 24;
@@ -339,12 +340,20 @@ export default function Browse() {
       sort?: string;
     }) => {
       const committedSearch = new URLSearchParams(searchString).get("search") || "";
+      const nextSearch = overrides.search ?? committedSearch;
+      const nextTags = overrides.tags ?? selectedTags;
+      // Typing a query or picking tags implies "best match"; an explicit sort
+      // choice (e.g. "Newest") is never overridden.
+      const wantsRelevance =
+        overrides.sort === undefined &&
+        sort === "newest" &&
+        (nextSearch.trim().length > 0 || nextTags.length > 0);
       const next = {
         search: committedSearch,
         tags: selectedTags,
         gender,
         resolution,
-        sort: sort as string,
+        sort: (wantsRelevance ? "relevant" : sort) as string,
         ...overrides,
       };
       setSearch(next.search);

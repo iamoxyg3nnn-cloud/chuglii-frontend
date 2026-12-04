@@ -83,6 +83,7 @@ export default function PerformerProfile() {
   const [page, setPage] = useState(initialPage);
   const PAGE_SIZE = 40;
   const allRecordings = profile?.recordings ?? [];
+  const similarPerformers = profile?.similar_performers ?? [];
   const totalPages = Math.ceil(allRecordings.length / PAGE_SIZE);
   // Clamp so navigating between performers (or the list shrinking) never
   // leaves us on a page beyond the last valid one (blank grid / "Page 3 of 2").
@@ -170,6 +171,11 @@ export default function PerformerProfile() {
     return proxyUrl(rec.thumbnail_url || rec.preview_url || null);
   }, null) ?? null;
 
+  // Tracked performers can have a profile (and avatar) before their first
+  // recording exists — fall back to the catalogue avatar so the header isn't
+  // just initials.
+  const profileAvatar = latestThumbnail ?? proxyUrl(profile?.avatar_url ?? null);
+
   // Public, indexable performer profile metadata (overrides the generic
   // RouteSeoMeta fallback once the profile request resolves).
   const seoConfig = useMemo(() => {
@@ -178,7 +184,7 @@ export default function PerformerProfile() {
     const username = profile.username;
     const count = profile.recording_count ?? profile.recordings?.length ?? 0;
     const canonical = canonicalUrl(`/performers/${encodeURIComponent(username)}`);
-    const image = absoluteUrl(latestThumbnail);
+    const image = absoluteUrl(profileAvatar);
     const genderLabel = profile.gender
       ? `${profile.gender.charAt(0).toUpperCase()}${profile.gender.slice(1)} `
       : "";
@@ -248,7 +254,7 @@ export default function PerformerProfile() {
         ],
       },
     };
-  }, [profile, latestThumbnail]);
+  }, [profile, profileAvatar]);
 
   usePageSeo(seoConfig);
 
@@ -278,11 +284,11 @@ export default function PerformerProfile() {
     <Layout>
       <div className="relative border-b border-border/50 overflow-hidden bg-gradient-to-b from-secondary/40 to-transparent">
         {/* Background image with parallax-style overlay */}
-        {latestThumbnail && (
+        {profileAvatar && (
           <>
             <div
               className="absolute inset-0 bg-cover bg-center opacity-[0.06] scale-105"
-              style={{ backgroundImage: `url(${latestThumbnail})` }}
+              style={{ backgroundImage: `url(${profileAvatar})` }}
             />
             <div className="absolute inset-0 bg-gradient-to-t from-background via-background/60 to-transparent" />
           </>
@@ -293,9 +299,9 @@ export default function PerformerProfile() {
               <Skeleton className="w-20 h-20 rounded-full shrink-0" />
             ) : (
               <div className="w-20 h-20 rounded-full overflow-hidden shrink-0 ring-2 ring-border/60 bg-secondary shadow-lg">
-                {latestThumbnail ? (
+                {profileAvatar ? (
                   <OptimizedImage
-                    src={latestThumbnail}
+                    src={profileAvatar}
                     alt={profile?.username ?? ""}
                     width="avatar"
                     className="w-full h-full object-cover object-top"
@@ -446,11 +452,65 @@ export default function PerformerProfile() {
             <div className="w-14 h-14 rounded-full bg-secondary/50 flex items-center justify-center mx-auto mb-4">
               <FilmStrip size={28} weight="duotone" className="text-muted-foreground/30" />
             </div>
-            <p className="text-sm text-muted-foreground mb-1">No recordings found for this performer.</p>
+            <p className="text-sm text-muted-foreground mb-1">
+              {profile?.in_pool ? "No recordings from this performer yet." : "No recordings found for this performer."}
+            </p>
             <p className="text-xs text-muted-foreground/40">
-              Recordings will appear here once they're archived.
+              {profile?.in_pool
+                ? "They're queued in our recording fleet — recordings will appear here as soon as one is captured and archived."
+                : "Recordings will appear here once they're archived."}
             </p>
           </div>
+        )}
+
+        {similarPerformers.length > 0 && (
+          <section className="mt-14 border-t border-border/50 pt-10">
+            <div className="flex items-center justify-between mb-6">
+              <h2 className="flex items-center gap-2 text-xs uppercase tracking-[0.25em] text-muted-foreground font-semibold">
+                <UsersThree size={14} weight="duotone" className="text-primary" />
+                Similar performers
+              </h2>
+              <Link
+                href="/performers"
+                className="text-xs text-muted-foreground hover:text-foreground transition-colors"
+              >
+                Directory →
+              </Link>
+            </div>
+            <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-y-6 gap-x-3">
+              {similarPerformers.map((performer) => (
+                <Link
+                  key={performer.username}
+                  href={`/performers/${encodeURIComponent(performer.username)}`}
+                  className="group flex flex-col items-center gap-2 text-center focus-visible:outline-none"
+                >
+                  <div className="w-16 h-16 rounded-full overflow-hidden ring-2 ring-border/50 bg-secondary transition-all duration-200 group-hover:ring-primary/60 group-focus-visible:ring-primary/60">
+                    {performer.latest_thumbnail ? (
+                      <img
+                        src={proxyUrl(performer.latest_thumbnail) ?? undefined}
+                        alt={performer.username}
+                        loading="lazy"
+                        decoding="async"
+                        className="w-full h-full object-cover object-top"
+                      />
+                    ) : (
+                      <div className="w-full h-full flex items-center justify-center">
+                        <span className="text-sm font-black text-muted-foreground/30 uppercase">
+                          {performer.username.slice(0, 2)}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                  <span className="w-full text-xs text-muted-foreground group-hover:text-foreground truncate transition-colors">
+                    {performer.username}
+                  </span>
+                  <span className="text-[10px] text-muted-foreground/50 tabular-nums">
+                    {performer.recording_count} recording{performer.recording_count === 1 ? "" : "s"}
+                  </span>
+                </Link>
+              ))}
+            </div>
+          </section>
         )}
       </div>
     </Layout>

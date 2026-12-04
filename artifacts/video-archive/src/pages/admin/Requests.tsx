@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from "react";
+import { Fragment, useState, useEffect, useCallback } from "react";
 import { useAuth } from "@/contexts/AuthContext";
 import { resolveApiPath } from "@/lib/api-base";
 import {
@@ -75,16 +75,31 @@ export default function AdminRequests() {
 
   const updateStatus = async (id: number, newStatus: string) => {
     setUpdating(id);
+    setError(null);
     try {
       const res = await fetch(resolveApiPath(`/api/admin/requests/${id}/status`), {
         method: "PATCH",
         headers: headers(),
         body: JSON.stringify({ status: newStatus }),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        // Surface the server's reason (e.g. "MissingPerformerError") instead of
+        // failing silently and leaving the admin guessing what happened.
+        let message = `Failed to update request (HTTP ${res.status})`;
+        try {
+          const body = await res.json();
+          if (body?.error) message = body.error;
+        } catch {
+          // Non-JSON error body — keep the generic message.
+        }
+        throw new Error(message);
+      }
       setRequests((prev) => prev.map((r) => (r.id === id ? { ...r, status: newStatus } : r)));
-    } catch {
-      loadRequests();
+    } catch (e: any) {
+      // The PATCH may have applied before the error (e.g. approval followed by a
+      // failed pool insert), so refetch to resync, then show the reason.
+      await loadRequests();
+      setError(e?.message ?? "Failed to update request status");
     } finally {
       setUpdating(null);
     }
@@ -94,15 +109,26 @@ export default function AdminRequests() {
     const confirmed = window.confirm("Delete this request?");
     if (!confirmed) return;
 
+    setError(null);
     try {
       const res = await fetch(resolveApiPath(`/api/admin/requests/${id}`), {
         method: "DELETE",
         headers: headers(),
       });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      if (!res.ok) {
+        let message = `Failed to delete request (HTTP ${res.status})`;
+        try {
+          const body = await res.json();
+          if (body?.error) message = body.error;
+        } catch {
+          // Non-JSON error body — keep the generic message.
+        }
+        throw new Error(message);
+      }
       setRequests((prev) => prev.filter((r) => r.id !== id));
-    } catch {
-      loadRequests();
+    } catch (e: any) {
+      await loadRequests();
+      setError(e?.message ?? "Failed to delete request");
     }
   };
 
@@ -184,12 +210,8 @@ export default function AdminRequests() {
               </TableHeader>
               <TableBody>
                 {filtered.map((req) => (
-                  <div key={req.id}>
-                    <TableRow
-                      key={req.id}
-                      className="cursor-pointer"
-                      onClick={() => setExpandedId(expandedId === req.id ? null : req.id)}
-                    >
+                  <Fragment key={req.id}>
+                    <TableRow key={req.id}>
                       <TableCell>
                         <Badge variant={req.status as any}>
                           {req.status}
@@ -218,7 +240,7 @@ export default function AdminRequests() {
                         {formatRelativeTime(req.created_at)}
                       </TableCell>
                       <TableCell className="text-right">
-                        <div className="flex items-center justify-end gap-1" onClick={(e) => e.stopPropagation()}>
+                        <div className="flex items-center justify-end gap-1">
                           {req.status === "pending" && (
                             <>
                               <Button
@@ -227,6 +249,7 @@ export default function AdminRequests() {
                                 disabled={updating === req.id}
                                 className="h-8 w-8 text-muted-foreground hover:text-green-400"
                                 title="Approve"
+                                aria-label={`Approve request for @${req.performer_username ?? "direct link"}`}
                               >
                                 <CheckCircle size={16} weight="duotone" />
                               </Button>
@@ -236,6 +259,7 @@ export default function AdminRequests() {
                                 disabled={updating === req.id}
                                 className="h-8 w-8 text-muted-foreground hover:text-red-400"
                                 title="Reject"
+                                aria-label={`Reject request for @${req.performer_username ?? "direct link"}`}
                               >
                                 <XCircle size={16} weight="duotone" />
                               </Button>
@@ -256,6 +280,7 @@ export default function AdminRequests() {
                             onClick={() => deleteRequest(req.id)}
                             className="h-8 w-8 text-muted-foreground hover:text-destructive"
                             title="Delete"
+                            aria-label={`Delete request for @${req.performer_username ?? "direct link"}`}
                           >
                             <Trash size={14} />
                           </Button>
@@ -263,6 +288,8 @@ export default function AdminRequests() {
                             variant="ghost" size="icon"
                             onClick={() => setExpandedId(expandedId === req.id ? null : req.id)}
                             className="h-8 w-8 text-muted-foreground"
+                            aria-expanded={expandedId === req.id}
+                            aria-label={expandedId === req.id ? "Hide request details" : "Show request details"}
                           >
                             {expandedId === req.id ? <CaretUp size={16} /> : <CaretDown size={16} />}
                           </Button>
@@ -319,7 +346,7 @@ export default function AdminRequests() {
                         </TableCell>
                       </TableRow>
                     )}
-                  </div>
+                  </Fragment>
                 ))}
               </TableBody>
             </Table>

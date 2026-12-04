@@ -22,6 +22,7 @@ import { useRecentlyWatched } from "@/hooks/use-recently-watched";
 import { usePreloadRecordings } from "@/hooks/use-preload-recordings";
 import { useConnectionConstrained } from "@/hooks/use-connection-quality";
 import { buildThumbnailFallbacks } from "@/lib/mirrors";
+import { excludeAlreadyShown } from "@/lib/discovery";
 import { AdLeaderboard } from "@/components/ads/AdLeaderboard";
 import { Search, ArrowRight, TrendingUp, Clock, Users, Tags, Clapperboard, Star, AlertCircle, RefreshCw } from "lucide-react";
 
@@ -74,12 +75,20 @@ export default function Home() {
     { query: { queryKey: getListRecordingsQueryKey(popularParams), staleTime: 30_000, placeholderData: keepPreviousData } },
   );
   const recentlyWatched = useRecentlyWatched();
-  const excludeIds = recentlyWatched.size > 0 ? [...recentlyWatched].join(",") : undefined;
+  // Global rail deliberately omits the per-user `exclude` so every visitor
+  // shares one edge-cache entry; watched items are filtered just below.
   const { data: recData, isLoading: recLoading } = useListRecommendations(
-    { limit: 16, exclude: excludeIds },
-    { enabled: true, placeholderData: keepPreviousData, staleTime: 30_000 },
+    { limit: 16, mode: "blend" },
+    { enabled: true, placeholderData: keepPreviousData, staleTime: 60_000 },
   );
-  const recommendations = (recData?.data ?? []).filter(hasThumbnail).slice(0, 8);
+  // Explicit subscriptions only — this is the sole per-user rail, and it is
+  // empty for guests / users who follow nobody.
+  const { data: newForYou = [] } = useQuery({
+    queryKey: ["user", "new-for-you"],
+    queryFn: () => userApi.getNewForYou(8, 14),
+    enabled: !!user,
+    staleTime: 60_000,
+  });
 
   const { data: topPerformersData, isLoading: performersLoading } = useListPerformers(undefined, { staleTime: 30_000 });
   const topPerformers = topPerformersData?.performers ?? [];
@@ -87,6 +96,28 @@ export default function Home() {
 
   const recordings = (tab === "recent" ? recentData?.data : popularData?.data)?.filter(hasThumbnail).slice(0, pageSize);
   const continueWithThumbnails = continueWatching.filter((item) => hasThumbnail(cloudItemToRecording(parseCloudItem(item))));
+
+  // Keep the rails disjoint from the grid above them so the page never shows
+  // the same clip twice.
+  const shownInFeed = (recordings ?? []).map((rec) => ({
+    id: rec.id,
+    username: rec.username,
+    room_title: rec.room_title,
+    filename: rec.filename,
+  }));
+  const recommendations = excludeAlreadyShown(
+    (recData?.data ?? []).filter(hasThumbnail),
+    shownInFeed,
+  )
+    .filter((rec) => !recentlyWatched.has(rec.id))
+    .slice(0, 8);
+  const followedRecordings = excludeAlreadyShown(
+    (newForYou ?? []).filter(hasThumbnail),
+    shownInFeed,
+  )
+    .filter((rec) => !recentlyWatched.has(rec.id))
+    .slice(0, 4);
+
   const loading = tab === "recent" ? recentLoading : popularLoading;
   const feedError = tab === "recent" ? recentError : popularError;
   const retryFeed = tab === "recent" ? retryRecent : retryPopular;
@@ -294,7 +325,40 @@ export default function Home() {
         </div>
       </section>
 
-      {/* You might like these — personalized recommendations */}
+      {/* New from performers you follow — explicit subscriptions only */}
+      {user && followedRecordings.length > 0 && (
+        <section className="border-t border-border/50 px-4 sm:px-6 py-14 relative overflow-hidden">
+          <div className="container mx-auto relative">
+            <div className="flex items-center justify-between mb-8">
+              <div className="flex items-center gap-3">
+                <div className="w-0.5 h-8 bg-primary/60 rounded-full shrink-0" aria-hidden="true" />
+                <div>
+                  <h2 className="flex items-center gap-2 text-xs uppercase tracking-[0.25em] text-muted-foreground font-semibold">
+                    <Users className="w-3.5 h-3.5 text-primary" />
+                    New from your performers
+                  </h2>
+                  <p className="text-[11px] text-muted-foreground/40 mt-0.5">
+                    Latest uploads from people you follow
+                  </p>
+                </div>
+              </div>
+              <Link
+                href="/performers"
+                className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors group"
+              >
+                Manage follows <ArrowRight className="w-3 h-3 transition-transform duration-200 group-hover:translate-x-0.5" />
+              </Link>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-x-4 gap-y-8 animate-fade-in-up">
+              {followedRecordings.map((rec) => (
+                <VideoCard key={rec.id} recording={rec} isWatched={false} showAdd />
+              ))}
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Hot in the archive — global, non-personalised ranking */}
       {(recommendations.length > 0 || recLoading) && (
         <section className="border-t border-border/50 px-4 sm:px-6 py-14 relative overflow-hidden section-accent">
           <div className="container mx-auto relative">
@@ -304,13 +368,19 @@ export default function Home() {
                 <div>
                   <h2 className="flex items-center gap-2 text-xs uppercase tracking-[0.25em] text-muted-foreground font-semibold">
                     <Star className="w-3.5 h-3.5 text-primary" />
-                    You might like these
+                    Hot in the archive
                   </h2>
                   <p className="text-[11px] text-muted-foreground/40 mt-0.5">
-                    {user ? "Based on your activity" : "Trending now"}
+                    Ranked by freshness, popularity and quality
                   </p>
                 </div>
               </div>
+              <Link
+                href="/browse?sort=relevant"
+                className="flex items-center gap-1.5 text-xs text-muted-foreground hover:text-foreground transition-colors group"
+              >
+                See more <ArrowRight className="w-3 h-3 transition-transform duration-200 group-hover:translate-x-0.5" />
+              </Link>
             </div>
 
             {recLoading ? (
@@ -341,7 +411,7 @@ export default function Home() {
 
       {/* Top Performers — Circular avatars */}
       {(topPerformers.length > 0 || performersLoading) && (
-        <section className="border-t border-border/50 px-4 sm:px-6 py-14 relative overflow-hidden" section-accent>
+        <section className="border-t border-border/50 px-4 sm:px-6 py-14 relative overflow-hidden section-accent">
           <div className="container mx-auto">
             <div className="flex items-center justify-between mb-8">
               <h2 className="flex items-center gap-2 text-xs uppercase tracking-[0.25em] text-muted-foreground font-semibold">
