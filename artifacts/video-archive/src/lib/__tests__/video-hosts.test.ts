@@ -17,6 +17,9 @@ describe("detectHostLabel", () => {
     ["https://dr0pstream.com/d/abc1234", "Dropload"],
     ["https://anonmp4.com/embed/abc1234", "AnonMP4"],
     ["https://anonmp4.to/v/abc1234", "AnonMP4"],
+    ["https://fileditchvids.st/alpha27/a3f9c1b2d4e5f6071829/sample.mp4", "FileDitch"],
+    ["https://new.fileditch.com/d/abc1234", "FileDitch"],
+    ["https://streamain.com/en/AbC123/watch", "Streamain"],
     ["https://lulustream.com/e/abc1234", "LuluStream"],
     ["https://streamtape.com/v/abc", "Streamtape"],
     ["https://unknown-mirror.xyz/play/abc", "unknown-mirror.xyz"],
@@ -69,6 +72,11 @@ describe("isEmbedUrl", () => {
     expect(isEmbedUrl("https://dropload.io/e/12345678")).toBe(true);
     expect(isEmbedUrl("https://anonmp4.com/embed/12345678")).toBe(false);
     expect(isEmbedUrl("https://dr0pstream.com/e/12345678")).toBe(true);
+  });
+
+  it("treats fileditch and streamain as link-only hosts", () => {
+    expect(isEmbedUrl("https://fileditchvids.st/alpha27/a3f9c1b2d4e5f6071829/sample.mp4")).toBe(false);
+    expect(isEmbedUrl("https://streamain.com/en/AbC123/watch")).toBe(false);
   });
 
   it("recognizes path-based embed indicators", () => {

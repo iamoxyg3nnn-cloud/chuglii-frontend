@@ -30,6 +30,8 @@ export function detectHostLabel(url: string): string {
     if (hostname.includes("seek") || hostname.includes("embedseek") || hostname.includes("seeks.cloud")) return "SeekStreaming";
     if (hostname.includes("upns")) return "UPNshare";
     if (hostname.includes("anonmp4")) return "AnonMP4";
+    if (hostname.includes("fileditch")) return "FileDitch";
+    if (hostname.includes("streamain")) return "Streamain";
     if (hostname.includes("udrop")) return "UDrop";
     if (hostname.includes("vidmoly")) return "VidMoly";
     if (hostname.includes("sheeshfans")) return "SheeshFans";
@@ -105,6 +107,11 @@ export function isEmbedUrl(url: string): boolean {
     // with "Forbidden: Playback ticket already used or invalid session."
     // It must be launched top-level (popup window or new tab) where cookies are first-party.
     if (hostname.includes("anonmp4")) {
+      return false;
+    }
+    // Streamain's watch pages ({base}/en/{code}/watch) are not iframe players;
+    // open them top-level like other watch-page hosts.
+    if (hostname.includes("streamain")) {
       return false;
     }
     // Path-based detection for common embed patterns
