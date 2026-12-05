@@ -74,6 +74,7 @@ const VoyeurhouseWatch = lazyWithSkeleton(() => import("@/pages/VoyeurhouseWatch
 const ChineseFeed = lazyWithSkeleton(() => import("@/pages/ChineseFeed"), <SkeletonGridPage count={12} />, "ChineseFeed");
 const ChineseWatch = lazyWithSkeleton(() => import("@/pages/ChineseWatch"), <SkeletonDetailPage />, "ChineseWatch");
 const FangsungWatch = lazyWithSkeleton(() => import("@/pages/FangsungWatch"), <SkeletonDetailPage />, "FangsungWatch");
+const Tanhua911Watch = lazyWithSkeleton(() => import("@/pages/Tanhua911Watch"), <SkeletonDetailPage />, "Tanhua911Watch");
 const StudiosFeed = lazyWithSkeleton(() => import("@/pages/StudiosFeed"), <SkeletonGridPage count={12} />, "StudiosFeed");
 const StudiosWatch = lazyWithSkeleton(() => import("@/pages/StudiosWatch"), <SkeletonDetailPage />, "StudiosWatch");
 const LiveFeed = lazyWithSkeleton(() => import("@/pages/LiveFeed"), <SkeletonGridPage count={12} />, "LiveFeed");
@@ -264,6 +265,10 @@ function Router() {
         <Route path="/chinese/video/:id" component={ChineseWatch} />
         <Route path="/chinese/95da/video/:id" component={ChineseWatch} />
         <Route path="/chinese/fangsung/video/:id" component={FangsungWatch} />
+        <Route path="/chinese/tanhua911/video/:id" component={Tanhua911Watch} />
+        <Route path="/chinese/911tanhua">
+          <Redirect to="/chinese/tanhua911" replace />
+        </Route>
         <Route path="/chinese/madouer/video/:id" component={(props) => <StudiosWatch {...props} site="madouer" />} />
         <Route path="/chinese/dasj91/video/:id" component={(props) => <StudiosWatch {...props} site="dasj91" />} />
         <Route path="/chinese/madouhd/video/:id" component={(props) => <StudiosWatch {...props} site="madouhd" />} />

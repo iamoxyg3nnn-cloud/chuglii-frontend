@@ -4,6 +4,7 @@ import http from "node:http";
 import { Resolver, lookup as systemLookup } from "node:dns/promises";
 import net from "node:net";
 import { Readable } from "node:stream";
+import { createDecipheriv } from "node:crypto";
 import {
   getImageFromRedis,
   setImageInRedis,
@@ -478,13 +479,49 @@ async function fetchImageOnce(
         response ? `upstream ${response.status}` : "upstream fetch failed",
       );
     }
-    const contentType = response.headers.get("content-type") || "image/jpeg";
+    let contentType = response.headers.get("content-type") || "image/jpeg";
+    const parsedHost = new URL(urlStr).hostname.toLowerCase();
     // Refuse anything that could render as a document at our origin, and bound
     // the buffered size so an attacker-chosen URL can't exhaust function memory.
     if (!isSafeMediaType(contentType, new URL(urlStr))) {
       throw new Error(`unsafe upstream content type: ${contentType}`);
     }
-    const buffer = await readBodyBounded(response, MAX_IMAGE_BYTES);
+    let buffer = await readBodyBounded(response, MAX_IMAGE_BYTES);
+    if (
+      parsedHost === "biacea.cn" ||
+      parsedHost.endsWith(".biacea.cn") ||
+      parsedHost === "adjykj.com" ||
+      parsedHost.endsWith(".adjykj.com")
+    ) {
+      try {
+        const key = Buffer.from("f5d965df75336270", "utf8");
+        const iv = Buffer.from("97b60394abc2fbe1", "utf8");
+        const decipher = createDecipheriv("aes-128-cbc", key, iv);
+        const plain = Buffer.concat([decipher.update(buffer), decipher.final()]);
+        if (
+          plain.length >= 12 &&
+          plain.subarray(0, 4).toString("ascii") === "RIFF" &&
+          plain.subarray(8, 12).toString("ascii") === "WEBP"
+        ) {
+          buffer = plain;
+          contentType = "image/webp";
+        } else if (
+          plain.length >= 4 &&
+          plain[0] === 0x89 &&
+          plain[1] === 0x50 &&
+          plain[2] === 0x4e &&
+          plain[3] === 0x47
+        ) {
+          buffer = plain;
+          contentType = "image/png";
+        } else if (plain.length >= 2 && plain[0] === 0xff && plain[1] === 0xd8) {
+          buffer = plain;
+          contentType = "image/jpeg";
+        }
+      } catch {
+        // Leave original buffer if already plaintext or malformed
+      }
+    }
     const img: CachedImage = { buffer, contentType, status: response.status };
     cacheImageInMemory(urlStr, img);
     // Shared tier: another instance (or this one, after a CDN miss) can now

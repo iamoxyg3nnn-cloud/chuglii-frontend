@@ -3704,13 +3704,18 @@ async function handleApi(request, env, url, ctx) {
         });
       }
 
-      // 91dasj cover CDN (pic.biacea.cn): serves AES-128-CBC encrypted blobs
-      // (content-type binary/octet-stream). The site's image.0821.js decrypts
-      // client-side with a fixed key/iv; replicate that here so thumbnails
-      // render. Plaintext is the raw JPEG.
+      // 91dasj / 911tanhua cover CDNs (pic.biacea.cn, *.adjykj.com): serve AES-128-CBC
+      // encrypted blobs (content-type binary/octet-stream). Both sites' image loaders
+      // decrypt client-side with the fixed key/iv; replicate that here so thumbnails
+      // render cleanly as WebP/PNG/JPEG.
       if (
         upstreamRes.ok &&
-        (targetObj.hostname === "biacea.cn" || targetObj.hostname.endsWith(".biacea.cn"))
+        (
+          targetObj.hostname === "biacea.cn" ||
+          targetObj.hostname.endsWith(".biacea.cn") ||
+          targetObj.hostname === "adjykj.com" ||
+          targetObj.hostname.endsWith(".adjykj.com")
+        )
       ) {
         try {
           const encBuf = new Uint8Array(await upstreamRes.arrayBuffer());
@@ -3722,11 +3727,18 @@ async function handleApi(request, env, url, ctx) {
             ccDecode("57_55_98_54_48_51_57_52_97_98_99_50_102_98_101_49")
           );
           const aesKey = await crypto.subtle.importKey("raw", rawKey, "AES-CBC", false, ["decrypt"]);
-          const plain = await crypto.subtle.decrypt({ name: "AES-CBC", iv: rawIv }, aesKey, encBuf);
-          return new Response(plain, {
+          const plainBuf = await crypto.subtle.decrypt({ name: "AES-CBC", iv: rawIv }, aesKey, encBuf);
+          const bytes = new Uint8Array(plainBuf);
+          let imgType = "image/jpeg";
+          if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
+            imgType = "image/webp";
+          } else if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
+            imgType = "image/png";
+          }
+          return new Response(plainBuf, {
             status: 200,
             headers: {
-              "Content-Type": "image/jpeg",
+              "Content-Type": imgType,
               "Cache-Control": "public, max-age=31536000, immutable",
               "Access-Control-Allow-Origin": "*",
             },
@@ -4890,6 +4902,88 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
     return resolveResp;
   }
 
+  // ─── 911Tanhua play-time resolver (/api/911tanhua/resolve) ─────────────
+  // 911tanhua.com stream URLs carry ~2h AliCDN auth_key tokens that return
+  // 403 when expired/tampered, so ingest stores "resolve". At play time this
+  // route calls POST /videos/{id}/playback, extracts streams.main (or hevc
+  // fallback), fetches the m3u8 playlist, and rewrites keys/maps/segments
+  // through /api/player/stream. Edge-cached 25 min safely inside the ~2h TTL.
+  if (path === "/api/911tanhua/resolve") {
+    const postId = (url.searchParams.get("id") || "").trim();
+    if (!/^[1-9][0-9]{0,18}$/.test(postId)) {
+      return errorResponse("Missing or invalid 911tanhua video id", 400);
+    }
+
+    const resolveCache = caches.default;
+    const resolveKey = new Request(url.toString() + "&rv=1", { method: "GET" });
+    try {
+      const cachedResolve = await resolveCache.match(resolveKey);
+      if (cachedResolve) return cachedResolve;
+    } catch (e) {}
+
+    const tUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+    const pbResp = await fetch(`https://911tanhua.com/videos/${postId}/playback`, {
+      method: "POST",
+      headers: {
+        "User-Agent": tUa,
+        "Content-Type": "application/json",
+        "Origin": "https://911tanhua.com",
+        "Referer": "https://911tanhua.com/",
+      },
+      body: "{}",
+    });
+    if (!pbResp.ok) return errorResponse("Playback API request failed", 502);
+
+    let pbJson;
+    try {
+      pbJson = await pbResp.json();
+    } catch (e) {
+      return errorResponse("Invalid playback API JSON", 502);
+    }
+    const streams = (pbJson && pbJson.data && pbJson.data.streams) || {};
+    const masterOrMediaUrl = streams.main || streams.hevc || "";
+    if (!masterOrMediaUrl || !masterOrMediaUrl.startsWith("http")) {
+      return errorResponse("No playable stream returned", 404);
+    }
+
+    const m3u8Resp = await fetch(masterOrMediaUrl, { headers: { "User-Agent": tUa } });
+    if (!m3u8Resp.ok) return errorResponse("Upstream playlist fetch failed", 502);
+
+    const m3u8Text = await m3u8Resp.text();
+    const parsedM3 = new URL(masterOrMediaUrl);
+    const m3Origin = parsedM3.origin;
+    const m3Base = parsedM3.pathname.substring(0, parsedM3.pathname.lastIndexOf("/") + 1);
+    const toAbs = (uri) =>
+      uri.startsWith("http://") || uri.startsWith("https://")
+        ? uri
+        : (uri.startsWith("/") ? m3Origin + uri : m3Origin + m3Base + uri);
+
+    const rewritten = m3u8Text.split("\n").map((line) => {
+      const trimmed = line.trim();
+      if (!trimmed) return line;
+      if (trimmed.startsWith("#EXT-X-KEY:") || trimmed.startsWith("#EXT-X-MAP:")) {
+        return line.replace(/URI=["']([^"']+)["']/, (_m, uri) =>
+          `URI="/api/player/stream?url=${encodeURIComponent(toAbs(uri))}"`
+        );
+      }
+      if (trimmed.startsWith("#")) return line;
+      return `/api/player/stream?url=${encodeURIComponent(toAbs(trimmed))}`;
+    }).join("\n");
+
+    const resolveResp = new Response(rewritten, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/vnd.apple.mpegurl",
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
+        "Access-Control-Allow-Headers": "*",
+        "Cache-Control": "public, max-age=1500",
+      },
+    });
+    try { await resolveCache.put(resolveKey, resolveResp.clone()); } catch (e) {}
+    return resolveResp;
+  }
+
   // ─── Edge HLS Stream Manifest Proxy (/api/player/stream) ───────────
   // Proxies M3U8 master/variant manifests, AES encryption keys, and TS segments for LuluStream, FC2Stream, and EarnVids.
   // Spoofs User-Agent: Mozilla/5.0 to bypass tnmr.org bot blocking, and adds CORS Access-Control-Allow-Origin: *
@@ -4927,6 +5021,8 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
       // madouhd (Phase C): playlists live on sxtmo but segments rotate across
       // CloudFront distributions (e.g. d194uwh9agusk5.cloudfront.net).
       "cloudfront.net",
+      // 911tanhua.com manifests (yd-dkqg-*.tjyyjk.cn) and encrypted keys/segments (*.adjykj.com)
+      "tjyyjk.cn", "adjykj.com",
     ];
     const hostMatch = streamUpstreamUrl.match(/^https?:\/\/([^/?#]+)/i);
     const reqHost = hostMatch ? hostMatch[1].toLowerCase() : "";
@@ -5288,8 +5384,8 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
         const trimmed = line.trim();
         if (!trimmed) return line;
 
-        // Rewrite #EXT-X-KEY URI="..."
-        if (trimmed.startsWith("#EXT-X-KEY:")) {
+        // Rewrite #EXT-X-KEY and #EXT-X-MAP URI="..."
+        if (trimmed.startsWith("#EXT-X-KEY:") || trimmed.startsWith("#EXT-X-MAP:")) {
           return line.replace(/URI=["']([^"']+)["']/, (match, uri) => {
             const absoluteUri = uri.startsWith("http://") || uri.startsWith("https://")
               ? uri

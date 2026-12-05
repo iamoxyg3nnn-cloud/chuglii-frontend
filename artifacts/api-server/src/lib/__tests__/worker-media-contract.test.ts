@@ -125,4 +125,12 @@ describe("deployed worker: media proxy", () => {
     // mentions the old option, so match the actual option syntax).
     expect(block).not.toMatch(/cacheEverything:\s*true\s*[,}]/);
   });
+
+  it("supports 911tanhua play-time resolver, AES thumbnails, and HLS hosts", () => {
+    expect(worker).toContain('if (path === "/api/911tanhua/resolve")');
+    expect(worker).toContain("https://911tanhua.com/videos/${postId}/playback");
+    expect(worker).toContain('targetObj.hostname.endsWith(".adjykj.com")');
+    expect(worker).toContain('"tjyyjk.cn", "adjykj.com"');
+    expect(worker).toContain('trimmed.startsWith("#EXT-X-MAP:")');
+  });
 });

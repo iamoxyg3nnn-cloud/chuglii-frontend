@@ -139,6 +139,84 @@ router.get("/player", async (req, res) => {
 });
 
 /**
+ * Play-time resolver for 911tanhua.com (short-lived AliCDN auth_key tokens).
+ * Calls POST https://911tanhua.com/videos/{id}/playback and rewrites playlist
+ * keys, init maps, and segments through /api/player/stream.
+ */
+router.get("/911tanhua/resolve", async (req, res) => {
+  const postId = typeof req.query.id === "string" ? req.query.id.trim() : "";
+  if (!/^[1-9][0-9]{0,18}$/.test(postId)) {
+    res.status(400).json({ error: "Missing or invalid 911tanhua video id" });
+    return;
+  }
+
+  try {
+    const ua =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36";
+    const pbResp = await fetch(`https://911tanhua.com/videos/${postId}/playback`, {
+      method: "POST",
+      headers: {
+        "User-Agent": ua,
+        "Content-Type": "application/json",
+        Origin: "https://911tanhua.com",
+        Referer: "https://911tanhua.com/",
+      },
+      body: "{}",
+    });
+    if (!pbResp.ok) {
+      res.status(502).json({ error: `Playback API returned ${pbResp.status}` });
+      return;
+    }
+
+    const pbJson = (await pbResp.json()) as {
+      data?: { streams?: { main?: string; hevc?: string } };
+    };
+    const streamUrl = pbJson?.data?.streams?.main || pbJson?.data?.streams?.hevc || "";
+    if (!streamUrl || !streamUrl.startsWith("http")) {
+      res.status(404).json({ error: "No playable stream returned" });
+      return;
+    }
+
+    const m3Resp = await fetch(streamUrl, { headers: { "User-Agent": ua } });
+    if (!m3Resp.ok) {
+      res.status(502).json({ error: `Upstream playlist returned ${m3Resp.status}` });
+      return;
+    }
+    const m3Text = await m3Resp.text();
+    const parsedM3 = new URL(streamUrl);
+    const toAbs = (uri: string) => {
+      try {
+        return new URL(uri, parsedM3).toString();
+      } catch {
+        return uri;
+      }
+    };
+
+    const rewritten = m3Text
+      .split(/\r?\n/)
+      .map((line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return line;
+        if (trimmed.startsWith("#EXT-X-KEY:") || trimmed.startsWith("#EXT-X-MAP:")) {
+          return line.replace(/URI=["']([^"']+)["']/, (_m, uri: string) =>
+            `URI="/api/player/stream?url=${encodeURIComponent(toAbs(uri))}"`,
+          );
+        }
+        if (trimmed.startsWith("#")) return line;
+        return `/api/player/stream?url=${encodeURIComponent(toAbs(trimmed))}`;
+      })
+      .join("\n");
+
+    res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Cache-Control", "public, max-age=1500");
+    res.status(200).send(rewritten);
+  } catch {
+    res.status(500).json({ error: "Failed to resolve 911tanhua stream" });
+  }
+});
+
+/**
  * Stream proxy for direct MP4/WebM files that require a spoofed Referer and
  * Range-capable passthrough (sheeshfans, influencersgonewild).
  * The browser's native <video> element cannot inject a custom Referer header,

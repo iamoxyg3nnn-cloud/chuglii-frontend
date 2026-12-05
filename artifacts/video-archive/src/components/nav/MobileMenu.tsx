@@ -230,7 +230,7 @@ export function MobileMenu({
                     Chinese
                   </span>
                   <span className="text-[10px] font-bold px-1.5 py-0.5 rounded bg-sky-500/20 text-sky-400 uppercase">
-                    5 SRC
+                    6 SRC
                   </span>
                 </span>
               </Link>

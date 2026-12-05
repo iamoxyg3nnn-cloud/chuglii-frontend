@@ -52,7 +52,7 @@ export const SCRAPER_CATEGORIES = [
     id: "chinese",
     name: "Chinese",
     href: "/chinese",
-    count: "5 SRC",
+    count: "6 SRC",
     icon: Magnet,
   },
   {

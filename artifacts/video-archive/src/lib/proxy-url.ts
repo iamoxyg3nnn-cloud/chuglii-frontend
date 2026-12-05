@@ -265,7 +265,10 @@ export function proxyUrl(url: string | null | undefined): string | null {
   // responses under these URLs for a year — bump the cache key so the
   // decrypting worker code actually runs.
   const bust =
-    parsed.hostname === "biacea.cn" || parsed.hostname.endsWith(".biacea.cn")
+    parsed.hostname === "biacea.cn" ||
+    parsed.hostname.endsWith(".biacea.cn") ||
+    parsed.hostname === "adjykj.com" ||
+    parsed.hostname.endsWith(".adjykj.com")
       ? "&rv=2"
       : "";
   const path = `${PROXY_PATH}?url=${encodeURIComponent(url)}${bust}`;

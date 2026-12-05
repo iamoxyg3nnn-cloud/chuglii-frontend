@@ -72,4 +72,11 @@ describe("proxyImageUrl host routing", () => {
     expect(parsed.searchParams.get("url")).toBe("https://cdn.imgchest.com/files/abc.jpg?v=2");
     expect(parsed.searchParams.get("w")).toBe("640");
   });
+
+  it("routes adjykj.com encrypted thumbnails through /api/media with rv=2 bust", () => {
+    const out = proxyImageUrl("https://new2.adjykj.com/images/2026/05/01/thumb.webp", { width: 640 })!;
+    const parsed = new URL(out, "https://app.invalid");
+    expect(parsed.pathname).toBe("/api/media");
+    expect(parsed.searchParams.get("rv")).toBe("2");
+  });
 });
