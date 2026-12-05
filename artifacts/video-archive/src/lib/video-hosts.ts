@@ -24,6 +24,7 @@ export function detectHostLabel(url: string): string {
     if (hostname.includes("mp4upload")) return "MP4Upload";
     if (hostname.includes("pixeldrain")) return "Pixeldrain";
     if (hostname.includes("gofile")) return "Gofile";
+    if (hostname.includes("vikingfile")) return "VikingFile";
     if (hostname.includes("streamwish")) return "Streamwish";
     if (hostname.includes("earnvids")) return "EarnVids";
     if (hostname.includes("seek") || hostname.includes("embedseek") || hostname.includes("seeks.cloud")) return "SeekStreaming";
