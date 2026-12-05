@@ -490,8 +490,11 @@ async function fetchImageOnce(
     if (
       parsedHost === "biacea.cn" ||
       parsedHost.endsWith(".biacea.cn") ||
+      parsedHost === "vojggi.cn" ||
+      parsedHost.endsWith(".vojggi.cn") ||
       parsedHost === "adjykj.com" ||
-      parsedHost.endsWith(".adjykj.com")
+      parsedHost.endsWith(".adjykj.com") ||
+      (contentType || "").toLowerCase().includes("octet-stream")
     ) {
       try {
         const key = Buffer.from("f5d965df75336270", "utf8");

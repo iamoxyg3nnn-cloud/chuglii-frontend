@@ -3704,21 +3704,20 @@ async function handleApi(request, env, url, ctx) {
         });
       }
 
-      // 91dasj / 911tanhua cover CDNs (pic.biacea.cn, *.adjykj.com): serve AES-128-CBC
-      // encrypted blobs (content-type binary/octet-stream). Both sites' image loaders
-      // decrypt client-side with the fixed key/iv; replicate that here so thumbnails
-      // render cleanly as WebP/PNG/JPEG.
-      if (
-        upstreamRes.ok &&
-        (
-          targetObj.hostname === "biacea.cn" ||
-          targetObj.hostname.endsWith(".biacea.cn") ||
-          targetObj.hostname === "adjykj.com" ||
-          targetObj.hostname.endsWith(".adjykj.com")
-        )
-      ) {
+      // 91dasj / 911tanhua cover CDNs (pic.biacea.cn, pic.vojggi.cn, *.adjykj.com):
+      // serve AES-128-CBC encrypted blobs (content-type binary/octet-stream).
+      // Also auto-detect any future rotated octet-stream cover CDN via decrypted magic bytes.
+      const upstreamCt = (upstreamRes.headers.get("content-type") || "").toLowerCase();
+      const isAesCoverHost =
+        targetObj.hostname === "biacea.cn" ||
+        targetObj.hostname.endsWith(".biacea.cn") ||
+        targetObj.hostname === "vojggi.cn" ||
+        targetObj.hostname.endsWith(".vojggi.cn") ||
+        targetObj.hostname === "adjykj.com" ||
+        targetObj.hostname.endsWith(".adjykj.com");
+      if (upstreamRes.ok && (isAesCoverHost || upstreamCt.includes("octet-stream"))) {
         try {
-          const encBuf = new Uint8Array(await upstreamRes.arrayBuffer());
+          const encBuf = new Uint8Array(await upstreamRes.clone().arrayBuffer());
           const ccDecode = (s) => s.split("_").map((a) => String.fromCharCode(parseInt(a))).join("");
           const rawKey = new TextEncoder().encode(
             ccDecode("102_53_100_57_54_53_100_102_55_53_51_51_54_50_55_48")
@@ -3729,20 +3728,26 @@ async function handleApi(request, env, url, ctx) {
           const aesKey = await crypto.subtle.importKey("raw", rawKey, "AES-CBC", false, ["decrypt"]);
           const plainBuf = await crypto.subtle.decrypt({ name: "AES-CBC", iv: rawIv }, aesKey, encBuf);
           const bytes = new Uint8Array(plainBuf);
-          let imgType = "image/jpeg";
+          let imgType = null;
           if (bytes.length >= 12 && bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) {
             imgType = "image/webp";
           } else if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
             imgType = "image/png";
+          } else if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) {
+            imgType = "image/jpeg";
+          } else if (bytes.length >= 4 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
+            imgType = "image/gif";
           }
-          return new Response(plainBuf, {
-            status: 200,
-            headers: {
-              "Content-Type": imgType,
-              "Cache-Control": "public, max-age=31536000, immutable",
-              "Access-Control-Allow-Origin": "*",
-            },
-          });
+          if (imgType) {
+            return new Response(plainBuf, {
+              status: 200,
+              headers: {
+                "Content-Type": imgType,
+                "Cache-Control": "public, max-age=31536000, immutable",
+                "Access-Control-Allow-Origin": "*",
+              },
+            });
+          }
         } catch (decErr) {
           // fall through to the normal pass-through below
         }

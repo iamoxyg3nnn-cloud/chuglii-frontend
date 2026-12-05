@@ -79,4 +79,11 @@ describe("proxyImageUrl host routing", () => {
     expect(parsed.pathname).toBe("/api/media");
     expect(parsed.searchParams.get("rv")).toBe("2");
   });
+
+  it("routes vojggi.cn encrypted thumbnails through /api/media with rv=2 bust", () => {
+    const out = proxyImageUrl("https://pic.vojggi.cn/upload_01/xiao/20261204/2026120423424292228.jpeg", { width: 640 })!;
+    const parsed = new URL(out, "https://app.invalid");
+    expect(parsed.pathname).toBe("/api/media");
+    expect(parsed.searchParams.get("rv")).toBe("2");
+  });
 });

@@ -130,6 +130,8 @@ describe("deployed worker: media proxy", () => {
     expect(worker).toContain('if (path === "/api/911tanhua/resolve")');
     expect(worker).toContain("https://911tanhua.com/videos/${postId}/playback");
     expect(worker).toContain('targetObj.hostname.endsWith(".adjykj.com")');
+    expect(worker).toContain('targetObj.hostname.endsWith(".vojggi.cn")');
+    expect(worker).toContain('upstreamCt.includes("octet-stream")');
     expect(worker).toContain('"tjyyjk.cn", "adjykj.com"');
     expect(worker).toContain('trimmed.startsWith("#EXT-X-MAP:")');
   });

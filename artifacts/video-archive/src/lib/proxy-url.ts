@@ -261,12 +261,14 @@ export function proxyUrl(url: string | null | undefined): string | null {
   if (isAlreadyProxied(url)) return url;
 
   const base = getApiBaseUrl();
-  // pic.biacea.cn (91dasj covers): the edge cached the pre-decrypt (encrypted)
-  // responses under these URLs for a year — bump the cache key so the
-  // decrypting worker code actually runs.
+  // pic.biacea.cn / pic.vojggi.cn / adjykj.com (91dasj & 911tanhua covers): the edge cached
+  // pre-decrypt (encrypted) responses under these URLs — bump the cache key so the
+  // decrypting worker code runs cleanly.
   const bust =
     parsed.hostname === "biacea.cn" ||
     parsed.hostname.endsWith(".biacea.cn") ||
+    parsed.hostname === "vojggi.cn" ||
+    parsed.hostname.endsWith(".vojggi.cn") ||
     parsed.hostname === "adjykj.com" ||
     parsed.hostname.endsWith(".adjykj.com")
       ? "&rv=2"
