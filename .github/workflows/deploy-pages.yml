@@ -64,14 +64,22 @@ jobs:
       # if it regressed.
       - name: Smoke-test the deployed media path
         run: |
-          for attempt in 1 2 3 4 5; do
+          # 5 x 15 s was not enough propagation grace: the 2026-12-05 deploy of
+          # c2e8ecd failed this gate with "2/5 checks passed" (HTML instead of
+          # image/mpegurl) while the exact same URLs returned the right content
+          # minutes later. Retry with exponential backoff for ~5 minutes so a
+          # slow edge rollout does not mark a good deploy as broken.
+          delay=15
+          for attempt in 1 2 3 4 5 6 7 8; do
             if node scripts/smoke-media.mjs --base "${{ vars.PUBLIC_SITE_URL || 'https://chuglii.in' }}"; then
               exit 0
             fi
-            echo "attempt $attempt failed; edge may still be propagating, retrying in 15s"
-            sleep 15
+            if [ "$attempt" -eq 8 ]; then break; fi
+            echo "attempt $attempt failed; edge may still be propagating, retrying in ${delay}s"
+            sleep "$delay"
+            delay=$(( delay < 60 ? delay * 2 : 60 ))
           done
-          echo "::error::media smoke test failed against the deployed site"
+          echo "::error::media smoke test failed against the deployed site (8 attempts over ~5 minutes)"
           exit 1
         env:
           VITE_SUPABASE_URL: ${{ secrets.VITE_SUPABASE_URL }}

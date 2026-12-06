@@ -20,21 +20,36 @@ jobs:
     name: Sync MMS & Viral Leaks via Cloudflare Edge
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      SITE: ${{ vars.PUBLIC_SITE_URL || 'https://chuglii.in' }}
     steps:
       - name: Trigger Indian / Desi MMS Sync
         run: |
           PAGES="${{ github.event.inputs.pages || '3' }}"
           echo "[*] Crawling latest Indian leaks (pages: $PAGES)..."
-          RESPONSE=$(curl -s -f "https://chuglii.in/api/scraper/sync?pages=${PAGES}")
-          echo "Response: $RESPONSE"
+          # `curl -f` only fails on a non-2xx status, and the edge function
+          # answers 200 with {"success": false} when the crawl itself fails. This
+          # job used to report success for those runs, so a dead edge crawler
+          # looked healthy for as long as nobody opened the JSON.
+          RESPONSE=$(curl -sS -f --max-time 240 "${SITE}/api/scraper/sync?pages=${PAGES}")
+          echo "Response: ${RESPONSE}"
+          SUCCESS=$(printf '%s' "${RESPONSE}" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("success")).lower())' 2>/dev/null || echo "unparsable")
+          if [ "${SUCCESS}" != "true" ]; then
+            echo "::error title=Indian MMS edge sync failed::success=${SUCCESS}"
+            exit 1
+          fi
 
       - name: Trigger Pakistani Leaks Sync
         run: |
           PAGES="${{ github.event.inputs.pages || '2' }}"
           echo "[*] Crawling latest Pakistani leaks (pages: $PAGES)..."
-          RESPONSE=$(curl -s -f "https://chuglii.in/api/scraper/sync?category=pakistani&pages=${PAGES}")
-          echo "Response: $RESPONSE"
+          RESPONSE=$(curl -sS -f --max-time 240 "${SITE}/api/scraper/sync?category=pakistani&pages=${PAGES}")
+          echo "Response: ${RESPONSE}"
+          SUCCESS=$(printf '%s' "${RESPONSE}" | python3 -c 'import json,sys; print(str(json.load(sys.stdin).get("success")).lower())' 2>/dev/null || echo "unparsable")
+          if [ "${SUCCESS}" != "true" ]; then
+            echo "::error title=Pakistani edge sync failed::success=${SUCCESS}"
+            exit 1
+          fi
 
-      - name: Verify Stored Counts
-        run: |
-          echo "[✓] Edge sync completed successfully."
+      - name: Summary
+        run: echo "[✓] Edge sync completed successfully (both categories returned success=true)."
