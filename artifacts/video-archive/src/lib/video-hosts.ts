@@ -6,6 +6,17 @@ export interface VideoServer {
   type: "iframe" | "link";
 }
 
+/**
+ * VikingFile rotates its domain and the mirrors are leetspeak clones of the
+ * brand (vikingfile.com -> vik1ngf1le.online). Match both shapes so a rotated
+ * link is still recognised as a VikingFile source.
+ */
+const VIKING_HOST_RE = /^(?:[a-z0-9-]*vikingfile[a-z0-9-]*|v[1il]k[1il]ngf[1il]l[3e])[.][a-z]{2,}$/i;
+
+export function isVikingFileHost(hostname: string): boolean {
+  return VIKING_HOST_RE.test(hostname);
+}
+
 export function detectHostLabel(url: string): string {
   try {
     const { hostname } = new URL(url);
@@ -24,7 +35,7 @@ export function detectHostLabel(url: string): string {
     if (hostname.includes("mp4upload")) return "MP4Upload";
     if (hostname.includes("pixeldrain")) return "Pixeldrain";
     if (hostname.includes("gofile")) return "Gofile";
-    if (hostname.includes("vikingfile")) return "VikingFile";
+    if (isVikingFileHost(hostname)) return "VikingFile";
     if (hostname.includes("streamwish")) return "Streamwish";
     if (hostname.includes("earnvids")) return "EarnVids";
     if (hostname.includes("seek") || hostname.includes("embedseek") || hostname.includes("seeks.cloud")) return "SeekStreaming";
@@ -97,6 +108,24 @@ export function normalizeAnonMP4Url(url: string): string {
   }
 }
 
+/**
+ * VikingFile publishes no /e/ or /embed/ player. Its own "Embed code" box
+ * iframes the "/f/{hash}" file page, so that watch page is the embed target,
+ * and every rotated mirror collapses back to the canonical host.
+ */
+export function normalizeVikingFileUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    if (!isVikingFileHost(parsed.hostname)) return url;
+    const segment = parsed.pathname.replace(/\/+$/, "").split("/").pop() ?? "";
+    const code = segment.replace(/\.html$/i, "");
+    if (!/^[A-Za-z0-9_-]{4,}$/.test(code)) return url;
+    return `https://vikingfile.com/f/${code}`;
+  } catch {
+    return url;
+  }
+}
+
 export function isEmbedUrl(url: string): boolean {
   const safeUrl = safeExternalUrl(url);
   if (!safeUrl) return false;
@@ -113,6 +142,11 @@ export function isEmbedUrl(url: string): boolean {
     // open them top-level like other watch-page hosts.
     if (hostname.includes("streamain")) {
       return false;
+    }
+    // VikingFile: the "/f/{code}" watch page is what the host's own embed
+    // snippet iframes, and it carries no X-Frame-Options / frame busting.
+    if (isVikingFileHost(hostname)) {
+      return true;
     }
     // Path-based detection for common embed patterns
     if (pathname.includes("/e/") || pathname.includes("/embed/") || pathname.includes("/player/") || pathname.includes("/v/")) {
@@ -202,6 +236,7 @@ export function normalizeVideoServerUrl(rawUrl: string): string {
       url = parsed.origin + "/e" + parsed.pathname.slice(2);
     }
     url = normalizeLuluStreamUrl(url);
+    url = normalizeVikingFileUrl(url);
     url = normalizeDroploadUrl(url);
     url = normalizeAnonMP4Url(url);
   } catch {}

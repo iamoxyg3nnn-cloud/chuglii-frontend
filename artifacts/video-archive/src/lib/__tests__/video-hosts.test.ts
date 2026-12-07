@@ -8,6 +8,7 @@ import {
   normalizeDroploadUrl,
   normalizeLuluStreamUrl,
   normalizeVideoServerUrl,
+  normalizeVikingFileUrl,
 } from "../video-hosts";
 
 describe("detectHostLabel", () => {
@@ -67,6 +68,24 @@ describe("normalizeLuluStreamUrl", () => {
   });
 });
 
+describe("normalizeVikingFileUrl", () => {
+  it("keeps the canonical /f/{code} watch page", () => {
+    expect(normalizeVikingFileUrl("https://vikingfile.com/f/wR3fvsPvHJ")).toBe(
+      "https://vikingfile.com/f/wR3fvsPvHJ",
+    );
+  });
+
+  it("collapses rotated leetspeak mirrors back to vikingfile.com", () => {
+    expect(normalizeVikingFileUrl("https://vik1ngf1le.online/f/wR3fvsPvHJ")).toBe(
+      "https://vikingfile.com/f/wR3fvsPvHJ",
+    );
+  });
+
+  it("leaves other hosts untouched", () => {
+    expect(normalizeVikingFileUrl("https://voe.sx/e/abc123")).toBe("https://voe.sx/e/abc123");
+  });
+});
+
 describe("isEmbedUrl", () => {
   it("recognizes dropload as embed-friendly and anonmp4 as link-only due to cross-site session auth", () => {
     expect(isEmbedUrl("https://dropload.io/e/12345678")).toBe(true);
@@ -77,6 +96,11 @@ describe("isEmbedUrl", () => {
   it("treats fileditch and streamain as link-only hosts", () => {
     expect(isEmbedUrl("https://fileditchvids.st/alpha27/a3f9c1b2d4e5f6071829/sample.mp4")).toBe(false);
     expect(isEmbedUrl("https://streamain.com/en/AbC123/watch")).toBe(false);
+  });
+
+  it("embeds VikingFile's /f/ watch page, which is what its own embed snippet iframes", () => {
+    expect(isEmbedUrl("https://vikingfile.com/f/wR3fvsPvHJ")).toBe(true);
+    expect(isEmbedUrl("https://vik1ngf1le.online/f/wR3fvsPvHJ")).toBe(true);
   });
 
   it("recognizes path-based embed indicators", () => {
@@ -90,6 +114,23 @@ describe("isEmbedUrl", () => {
 });
 
 describe("deriveServers", () => {
+  it("derives an in-page iframe server for VikingFile links", () => {
+    const servers = deriveServers(null, {
+      VikingFile: "https://vikingfile.com/f/wR3fvsPvHJ",
+    });
+    expect(servers).toEqual([
+      {
+        label: "VikingFile",
+        src: "https://vikingfile.com/f/wR3fvsPvHJ",
+        type: "iframe",
+      },
+    ]);
+  });
+
+  it("labels a rotated VikingFile mirror as VikingFile", () => {
+    expect(detectHostLabel("https://vik1ngf1le.online/f/wR3fvsPvHJ")).toBe("VikingFile");
+  });
+
   it("derives embed iframe server for dropload links", () => {
     const servers = deriveServers(null, {
       "Dropload": "https://dropload.io/d/abc12345",
