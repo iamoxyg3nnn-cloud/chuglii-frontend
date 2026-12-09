@@ -2591,7 +2591,12 @@ function hasSessionCookie(request) {
 
 async function handleApiEdgeCached(request, env, url, ctx) {
   const path = url.pathname.replace(/\/+$/, "");
+  // caches.default always exists in Cloudflare, but unit tests and any
+  // non-Workers host drive this module without it — degrade to a plain call
+  // rather than turning every route into a 500.
+  const cache = typeof caches !== "undefined" && caches.default ? caches.default : null;
   const cacheable =
+    !!cache &&
     request.method === "GET" &&
     !request.headers.has("authorization") &&
     !hasSessionCookie(request) &&
@@ -2599,7 +2604,6 @@ async function handleApiEdgeCached(request, env, url, ctx) {
 
   if (!cacheable) return handleApi(request, env, url, ctx);
 
-  const cache = caches.default;
   const key = new Request(url.toString(), { method: "GET" });
 
   try {

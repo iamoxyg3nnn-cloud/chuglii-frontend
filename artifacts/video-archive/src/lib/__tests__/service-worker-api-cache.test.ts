@@ -248,6 +248,7 @@ describe("service-worker API cache privacy and freshness", () => {
     const { listeners, deletedCacheNames } = bootWorker(fetchImpl, Date.now(), [
       "vault-api-v1",
       "vault-api-v2",
+      "vault-api-v3",
       "vault-images-v6",
       "vault-images-v7",
     ]);
@@ -260,8 +261,9 @@ describe("service-worker API cache privacy and freshness", () => {
     await activationPromise!;
 
     expect(deletedCacheNames).toContain("vault-api-v1");
+    expect(deletedCacheNames).toContain("vault-api-v2");
     expect(deletedCacheNames).toContain("vault-images-v6");
-    expect(deletedCacheNames).not.toContain("vault-api-v2");
+    expect(deletedCacheNames).not.toContain("vault-api-v3");
     expect(deletedCacheNames).not.toContain("vault-images-v7");
   });
 
