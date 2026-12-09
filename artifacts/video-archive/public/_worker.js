@@ -3522,6 +3522,42 @@ async function checkStripchatEdge(username, diag) {
   }
 }
 
+/**
+ * Increment a recording's viewer count, off the request path.
+ *
+ * Uses the `increment_viewer_count` RPC (atomic) and falls back to a
+ * read-modify-write for databases that predate the function. Best-effort by
+ * design: a lost increment is invisible, a stalled player is not.
+ */
+async function recordRecordingView(supabaseUrl, postgrestHeaders, id) {
+  try {
+    const rpcRes = await fetch(`${supabaseUrl}/rest/v1/rpc/increment_viewer_count`, {
+      method: "POST",
+      headers: { ...postgrestHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ p_recording_id: id }),
+    });
+    // `ok` covers the missing/null-RPC reply (recording gone or function not
+    // deployed) — nothing to repair for a background counter.
+    if (rpcRes.ok) return;
+
+    const fetchRes = await fetch(
+      `${supabaseUrl}/rest/v1/recordings?id=eq.${encodeURIComponent(id)}&select=viewers&limit=1`,
+      { headers: postgrestHeaders },
+    );
+    if (!fetchRes.ok) return;
+    const rows = await fetchRes.json();
+    if (!Array.isArray(rows) || rows.length === 0) return;
+    const newCount = (Number(rows[0].viewers) || 0) + 1;
+    await fetch(`${supabaseUrl}/rest/v1/recordings?id=eq.${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { ...postgrestHeaders, "Content-Type": "application/json", "Prefer": "return=minimal" },
+      body: JSON.stringify({ viewers: newCount }),
+    });
+  } catch {
+    /* best effort — view counting must never surface an error */
+  }
+}
+
 async function handleApi(request, env, url, ctx) {
   const supabaseUrl = env.SUPABASE_URL || "https://supabase.chuglii.in";
   const supabaseKey = env.SUPABASE_SERVICE_ROLE_KEY || env.SUPABASE_ANON_KEY || "eyJhbGciOiAiSFMyNTYiLCAidHlwIjogIkpXVCJ9.eyJyb2xlIjogImFub24iLCAiaXNzIjogInN1cGFiYXNlIiwgImlhdCI6IDE3MDAwMDAwMDAsICJleHAiOiAyMDE1MzYwMDAwfQ.NSqjip-vQHwHjATurt4ensfmKBHa4Pt5m_dLP909lV8";
@@ -7402,46 +7438,22 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
 
   // ── View counting ──────────────────────────────────────────────────────────
   // POST /api/recordings/:id/view
+  //
+  // Fire-and-forget. The SPA calls trackView() without awaiting it, dedupes one
+  // view per recording per browser session, and never reads the returned count
+  // (the number on the page comes from GET /api/recordings/:id). Awaiting the
+  // write therefore only made the player sit on a ~1 s Supabase round trip on
+  // every play. Respond immediately and let the increment run after the reply.
   const viewMatch = path.match(/^\/api\/recordings\/([^/]+)\/view$/);
   if (viewMatch && request.method === "POST") {
     const id = viewMatch[1];
     if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)) {
       return errorResponse("Invalid recording id", 400);
     }
-    try {
-      const rpcRes = await fetch(`${supabaseUrl}/rest/v1/rpc/increment_viewer_count`, {
-        method: "POST",
-        headers: { ...postgrestHeaders, "Content-Type": "application/json" },
-        body: JSON.stringify({ p_recording_id: id }),
-      });
-      if (rpcRes.ok) {
-        const viewers = await rpcRes.json();
-        if (typeof viewers === "number") {
-          return jsonResponse({ viewers }, 200, { "Cache-Control": "no-store" });
-        }
-      }
-      // Fallback if RPC returned null (not found) or RPC is missing
-      const fetchRes = await fetch(
-        `${supabaseUrl}/rest/v1/recordings?id=eq.${encodeURIComponent(id)}&select=viewers&limit=1`,
-        { headers: postgrestHeaders },
-      );
-      if (!fetchRes.ok) return errorResponse("Failed to record view", 500);
-      const rows = await fetchRes.json();
-      if (!rows.length) return errorResponse("Recording not found", 404);
-      const newCount = (Number(rows[0].viewers) || 0) + 1;
-      const patchRes = await fetch(
-        `${supabaseUrl}/rest/v1/recordings?id=eq.${encodeURIComponent(id)}`,
-        {
-          method: "PATCH",
-          headers: { ...postgrestHeaders, "Content-Type": "application/json", "Prefer": "return=minimal" },
-          body: JSON.stringify({ viewers: newCount }),
-        },
-      );
-      if (!patchRes.ok) return errorResponse("Failed to record view", 500);
-      return jsonResponse({ viewers: newCount }, 200, { "Cache-Control": "no-store" });
-    } catch {
-      return errorResponse("Failed to record view", 500);
-    }
+    const write = recordRecordingView(supabaseUrl, postgrestHeaders, id);
+    if (ctx) ctx.waitUntil(write);
+    else await write;
+    return jsonResponse({ recorded: true }, 200, { "Cache-Control": "no-store" });
   }
 
   // Fallback for unknown /api/* -> 404 JSON instead of HTML!

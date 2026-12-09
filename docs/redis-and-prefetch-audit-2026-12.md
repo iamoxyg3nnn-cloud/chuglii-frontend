@@ -96,14 +96,33 @@ Two consequences worth knowing:
 2. **Hot rankings will silently vanish.** `hot:rec:v1` expires in ~17 days and
    nothing in production bumps or rebuilds it (`/api/hot/*` is not routed).
 
-### Recommendations (not done — needs a product decision)
+## Decision (implemented 2026-12-09)
 
-- If hot rankings / view buffering are wanted, implement them in the worker
-  against the HTTPS bridge, or restore the api-server as the origin behind
-  `/api` (and keep the worker's edge cache in front of it). Do not add a
-  Cloudflare→`redis.chuglii.in` call to the read path without measuring: a plain
-  HTTPS command took **0.84–3.4 s** from outside, far too slow for an edge hit.
-- If they are not wanted, drop `hot:*`/`views:*` from the Redis role and treat
-  Redis as unused, so nobody builds on a layer that is not actually serving.
-- Regardless of the above, the worker's per-play RPC is the next origin-load
-  item: it is one Supabase round trip (~1 s at the origin) per play.
+**Redis stays out of the edge read path, and the per-play write no longer blocks.**
+
+1. **No Cloudflare → Redis call.** A plain HTTPS command against the bridge took
+   **0.84–3.4 s** and the bridge's isolate restarted mid-audit. Putting that on an
+   edge read path would trade a cache hit for a slower, less reliable hop.
+   The edge cache in `caches.default` is the caching layer production actually
+   runs, and it needs no external dependency.
+
+2. **Hot rankings are retired, not resurrected.** Nothing in the worker routes
+   `/api/hot/*`, and no deployed client calls it. Rebuilding them would mean
+   re-adding a Redis client to the edge for a feature nobody serves. `hot:*`
+   will expire on its own in ~17 days; treat Redis as unused infra until there
+   is a concrete product need.
+
+3. **The view write is now off the request path.** This is the real cost the
+   Redis view buffer was built to absorb, solved in the place that actually
+   runs: `POST /api/recordings/:id/view` validates the id, answers
+   `{recorded:true}` immediately, and runs `recordRecordingView()` in
+   `ctx.waitUntil`. The SPA calls `trackView()` without awaiting it, dedupes per
+   session, and never reads the returned count (the number on the page comes
+   from `GET /api/recordings/:id`), so nothing observable changes except that
+   the player stops waiting.
+   Measured against production before the change: **1.86 s / 5.07 s / 1.86 s**
+   for three POSTs.
+
+If hot rankings or a view buffer are wanted later, the shape to use is: worker
+route + short `caches.default` TTL for reads, and a Cron-Trigger drain for
+writes — not a synchronous Redis hop inside a user request.
