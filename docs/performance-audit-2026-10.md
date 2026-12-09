@@ -278,3 +278,31 @@ the origin.
 - The full `vite build` could not run on the local Windows/OneDrive checkout
   (`esbuild` fails to load `vite.config.ts` before any source is read — a
   pre-existing environment issue); CI builds on Ubuntu.
+
+## Media resizing — 2026-12-09
+
+`/api/media` accepted `w=` and `fmt=` since the beginning and silently ignored
+both, so the browser downloaded originals and scaled them down with CSS. Origin
+sizes measured on production:
+
+| Asset | Origin | Served before | Served now |
+|---|---|---|---|
+| Card thumbnail | 1280×720 JPEG, 38,645 B | same bytes | **640×360 webp, 18,248 B (−53%)** |
+| Sprite sheet | 2560×1440 JPEG, 318,091 B | same bytes | **1920×1080 webp, 234,306 B (−26%)** |
+| Animated preview | webp | same bytes | unchanged (animation preserved) |
+
+The zone already has Image Resizing enabled (`cf-resized: internal=ok`), so the
+worker now passes `cf.image` on the upstream fetch: `width` clamped to 64–2048
+with `fit: scale-down` (never enlarges), `format` limited to webp/avif/jpeg/png.
+Excluded by design: streams/playlists (Range semantics), AES-encrypted
+91dasj/911tanhua covers (undecodable), animated previews (`-preview.webp`,
+`.gif`), and SVG. A failed resize fetch falls back to the untouched original.
+
+Two operational notes:
+
+- **`MEDIA_RESIZE=0`** in the Pages environment disables the transform with no
+  code change. Image Resizing is billed per unique transformation per month.
+- Proxied image URLs carry `_mv=<n>` (`MEDIA_TRANSFORM_VERSION` in
+  `src/lib/proxy-url.ts`). Media is cached `immutable` for a year at the edge and
+  in the browser, so changing what a transform returns requires bumping that
+  version — otherwise existing URLs keep serving the old bytes.
