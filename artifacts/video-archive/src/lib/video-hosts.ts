@@ -236,6 +236,10 @@ export function normalizeVideoServerUrl(rawUrl: string): string {
     if (parsed.hostname.includes("vidara") && parsed.pathname.startsWith("/v/")) {
       url = parsed.origin + "/e" + parsed.pathname.slice(2);
     }
+    // Streamtape: /v/XXX is the full watch webpage, /e/XXX is the clean embed player
+    if (parsed.hostname.includes("streamtape") && parsed.pathname.startsWith("/v/")) {
+      url = parsed.origin + "/e" + parsed.pathname.slice(2);
+    }
     url = normalizeLuluStreamUrl(url);
     url = normalizeVikingFileUrl(url);
     url = normalizeDroploadUrl(url);

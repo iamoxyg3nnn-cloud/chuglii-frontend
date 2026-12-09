@@ -56,7 +56,7 @@ import {
   UserCircle, FilmStrip, ThumbsUp, ThumbsDown, BookmarkSimple, ShareNetwork,
   Check, HardDrives, DownloadSimple, Clock, Play, Code, Playlist, Shuffle,
   FolderSimplePlus, Plus, CaretDown, CaretLeft, CaretRight, ArrowSquareOut, SignIn, CheckCircle, ArrowClockwise,
-  SlidersHorizontal, Sparkle, Info, MonitorPlay, Heart, ArrowsOutSimple,
+  SlidersHorizontal, Sparkle, Info, MonitorPlay, Heart, ArrowsOutSimple, ArrowsInSimple,
 } from "@phosphor-icons/react";
 import { cn } from "@/lib/utils";
 
@@ -83,6 +83,40 @@ export default function VideoDetail() {
         || (document.documentElement as unknown as { webkitRequestFullscreen?: unknown }).webkitRequestFullscreen),
     [],
   );
+  const [isPlayerFullscreen, setIsPlayerFullscreen] = useState(false);
+
+  useEffect(() => {
+    const doc = document as unknown as {
+      fullscreenElement?: Element | null;
+      webkitFullscreenElement?: Element | null;
+    };
+    const onFsChange = () => {
+      const fsEl = doc.fullscreenElement ?? doc.webkitFullscreenElement ?? null;
+      setIsPlayerFullscreen(Boolean(playerRef.current && fsEl === playerRef.current));
+    };
+    document.addEventListener("fullscreenchange", onFsChange);
+    document.addEventListener("webkitfullscreenchange", onFsChange);
+    return () => {
+      document.removeEventListener("fullscreenchange", onFsChange);
+      document.removeEventListener("webkitfullscreenchange", onFsChange);
+    };
+  }, []);
+
+  const togglePlayerFullscreen = useCallback(() => {
+    const el = playerRef.current as (HTMLDivElement & { webkitRequestFullscreen?: () => void }) | null;
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => void;
+    };
+    if (doc.fullscreenElement ?? doc.webkitFullscreenElement) {
+      if (doc.exitFullscreen) doc.exitFullscreen().catch(() => {});
+      else doc.webkitExitFullscreen?.();
+    } else if (el?.requestFullscreen) {
+      el.requestFullscreen().catch(() => {});
+    } else {
+      el?.webkitRequestFullscreen?.();
+    }
+  }, []);
   const recSectionRef = useRef<HTMLDivElement>(null);
   const { user } = useAuth();
 
@@ -880,12 +914,27 @@ export default function VideoDetail() {
                     </div>
                   )}
 
+                  {/* Exit Fullscreen control when the wrapper div itself is fullscreen */}
+                  {isPlayerFullscreen && (
+                    <button
+                      type="button"
+                      onClick={togglePlayerFullscreen}
+                      aria-label="Exit Fullscreen"
+                      title="Exit Fullscreen"
+                      className="absolute top-3 right-3 z-40 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/80 hover:bg-black text-white/90 hover:text-white border border-white/20 text-xs font-semibold shadow-xl backdrop-blur-md transition-colors cursor-pointer"
+                    >
+                      <ArrowsInSimple size={14} weight="bold" />
+                      <span>Exit Fullscreen</span>
+                    </button>
+                  )}
+
                   {currentServer?.type === "iframe" ? (
                     <iframe
                       key={`${currentServer.src}-${activeServer}-${playerReloadKey}`}
                       src={currentServer.src}
                       className="w-full h-full border-0"
                       allow="autoplay *; fullscreen *; picture-in-picture *; encrypted-media *; accelerometer *; gyroscope *; display-capture *; screen-wake-lock *; clipboard-write *"
+                      allowFullScreen
                       referrerPolicy={iframeReferrerPolicy(currentServer.src)}
                       title={video.room_title || video.filename}
                     />
@@ -1023,23 +1072,21 @@ export default function VideoDetail() {
                     <div className="flex items-center gap-1.5 ml-auto">
                       <button
                         type="button"
-                        onClick={() => {
-                          const el = playerRef.current as any;
-                          const doc = document as any;
-                          if (doc.fullscreenElement ?? doc.webkitFullscreenElement) {
-                            if (doc.exitFullscreen) doc.exitFullscreen().catch(() => {});
-                            else doc.webkitExitFullscreen?.();
-                          } else if (el?.requestFullscreen) {
-                            el.requestFullscreen().catch(() => {});
-                          } else {
-                            el?.webkitRequestFullscreen?.();
-                          }
-                        }}
+                        onClick={togglePlayerFullscreen}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium bg-secondary/60 hover:bg-secondary text-muted-foreground hover:text-foreground border border-border/40 transition-colors cursor-pointer"
-                        title="Toggle Fullscreen"
+                        title={isPlayerFullscreen ? "Exit Fullscreen" : "Toggle Fullscreen"}
                       >
-                        <ArrowsOutSimple size={13} weight="bold" />
-                        <span>Fullscreen</span>
+                        {isPlayerFullscreen ? (
+                          <>
+                            <ArrowsInSimple size={13} weight="bold" />
+                            <span>Exit Fullscreen</span>
+                          </>
+                        ) : (
+                          <>
+                            <ArrowsOutSimple size={13} weight="bold" />
+                            <span>Fullscreen</span>
+                          </>
+                        )}
                       </button>
                     </div>
                   )}

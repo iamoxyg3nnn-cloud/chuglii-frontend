@@ -127,8 +127,9 @@ export function PlayerFrame({
     retry();
   }, [onNextSource, retry]);
 
-  // `allow` wins over the legacy `allowFullScreen` attribute (React warns when
-  // both are set), so fullscreen is granted through the permissions policy only.
+  // Keep both `allow="... fullscreen *"` and `allowFullScreen`: modern Chromium/Firefox
+  // use Permissions Policy, while Safari/WebKit and some third-party players (e.g. VOE)
+  // still check the boolean `allowfullscreen` attribute.
   const allowWithFullscreen = /\bfullscreen\b/.test(allow) ? allow : `${allow}; fullscreen *`;
 
   return (
@@ -141,6 +142,7 @@ export function PlayerFrame({
         referrerPolicy={referrerPolicy}
         sandbox={sandbox}
         allow={allowWithFullscreen}
+        allowFullScreen
         className="w-full h-full border-none bg-black"
       />
 

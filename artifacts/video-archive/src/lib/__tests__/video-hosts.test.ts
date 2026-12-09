@@ -131,6 +131,12 @@ describe("deriveServers", () => {
     expect(detectHostLabel("https://vik1ngf1le.online/f/wR3fvsPvHJ")).toBe("VikingFile");
   });
 
+  it("normalizes streamtape /v/ watch links to /e/ embed player", () => {
+    expect(normalizeVideoServerUrl("https://streamtape.com/v/abc1234/video.mp4")).toBe(
+      "https://streamtape.com/e/abc1234/video.mp4",
+    );
+  });
+
   it("derives embed iframe server for dropload links", () => {
     const servers = deriveServers(null, {
       "Dropload": "https://dropload.io/d/abc12345",
