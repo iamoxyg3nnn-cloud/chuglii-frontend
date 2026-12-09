@@ -336,7 +336,7 @@ export function proxyImageUrl(
   }
 
   const sep = base.includes("?") ? "&" : "?";
-  return `${base}${sep}w=${width}&fmt=${format}`;
+  return `${base}${sep}w=${width}&fmt=${format}&_mv=${MEDIA_TRANSFORM_VERSION}`;
 }
 
 
@@ -354,6 +354,16 @@ export function proxyImageUrl(
  * 1600×900) pass through untouched and keep their own known layouts.
  */
 const SPRITE_WIDTH = 1920;
+
+/**
+ * Bump when the media proxy's transform changes what a given `?url=&w=&fmt=`
+ * returns. Proxied image URLs are cached for a year at the edge AND in the
+ * visitor's browser, so a transform that starts producing different bytes (the
+ * 2026-12 resize + webp work) would otherwise never reach anyone who had
+ * already requested that URL. Changing this key makes every resized variant a
+ * fresh fetch once, instead of waiting for a 12-month cache to age out.
+ */
+const MEDIA_TRANSFORM_VERSION = 2;
 
 /**
  * Proxy URL for SPRITE SHEETS.
@@ -385,5 +395,5 @@ export function proxySpriteUrl(url: string | null | undefined): string | null {
   // getSpriteGrid() entry.
   if (!getSpriteGrid(url)) return base;
   const sep = base.includes("?") ? "&" : "?";
-  return `${base}${sep}w=${SPRITE_WIDTH}&fmt=webp`;
+  return `${base}${sep}w=${SPRITE_WIDTH}&fmt=webp&_mv=${MEDIA_TRANSFORM_VERSION}`;
 }
