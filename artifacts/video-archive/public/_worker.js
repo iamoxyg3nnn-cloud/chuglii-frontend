@@ -3833,18 +3833,26 @@ async function handleApi(request, env, url, ctx) {
         !isAnimatedMedia &&
         !/\.svg(\?|$)/i.test(targetObj.pathname) &&
         (resizeW > 0 || Boolean(resizeFmt));
+      // Large requests are sprite sheets (16-frame contact sheets shown as a
+      // hover preview at ~360 CSS px, in motion, one frame at a time). Their
+      // fine detail is never inspected, so they take a lower quality than a
+      // still image would: measured 318 KB JPEG -> 234 KB webp at the default
+      // quality, and the quality pass takes another bite without a visible
+      // difference at that display size. Thumbnails (640) keep the default.
+      const resizeQuality = resizeW >= 1280 ? 80 : 0;
       const resizeCf = wantResize
         ? {
             cf: {
               image: {
                 ...(resizeW > 0 ? { width: resizeW, fit: "scale-down" } : {}),
                 ...(resizeFmt ? { format: resizeFmt } : {}),
+                ...(resizeQuality ? { quality: resizeQuality } : {}),
               },
             },
           }
         : {};
       const resizeDebug = wantResize
-        ? `${resizeW > 0 ? `w${resizeW}` : "w-"}${resizeFmt ? `/${resizeFmt}` : ""}`
+        ? `${resizeW > 0 ? `w${resizeW}` : "w-"}${resizeFmt ? `/${resizeFmt}` : ""}${resizeQuality ? `/q${resizeQuality}` : ""}`
         : "";
 
       // ── Live segment fast path ──────────────────────────────────────

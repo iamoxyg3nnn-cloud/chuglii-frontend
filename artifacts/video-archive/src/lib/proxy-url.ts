@@ -366,6 +366,14 @@ const SPRITE_WIDTH = 1920;
 const MEDIA_TRANSFORM_VERSION = 2;
 
 /**
+ * Sprite sheets version independently of thumbnails. Their transform (width,
+ * webp AND a lower quality, see _worker.js) changes on its own schedule, and
+ * bumping the shared constant would re-download every thumbnail for a change
+ * that only affects sheets. Bump this when sheet output changes.
+ */
+const SPRITE_TRANSFORM_VERSION = 1;
+
+/**
  * Proxy URL for SPRITE SHEETS.
  *  - pixhost (and other proxied hosts): same-origin /api/media proxy, resized
  *    to SPRITE_WIDTH + webp.
@@ -395,5 +403,5 @@ export function proxySpriteUrl(url: string | null | undefined): string | null {
   // getSpriteGrid() entry.
   if (!getSpriteGrid(url)) return base;
   const sep = base.includes("?") ? "&" : "?";
-  return `${base}${sep}w=${SPRITE_WIDTH}&fmt=webp&_mv=${MEDIA_TRANSFORM_VERSION}`;
+  return `${base}${sep}w=${SPRITE_WIDTH}&fmt=webp&_sv=${SPRITE_TRANSFORM_VERSION}`;
 }
