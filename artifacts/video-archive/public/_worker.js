@@ -3522,6 +3522,30 @@ async function checkStripchatEdge(username, diag) {
   }
 }
 
+// ─── Media resize params (/api/media?w=&fmt=) ───────────────────────────────
+// The SPA has always sent `w=`/`fmt=` on /api/media; the proxy ignored them and
+// shipped the full-size original. Measured: card thumbnails are 1280×720 JPEGs
+// (38-64 KB) rendered into ~300px cards, sprite sheets 2560×1440 (250-318 KB).
+// Cloudflare Image Resizing is enabled on this zone (`cf-resized: internal=ok`),
+// so the parameters are applied through `cf.image`. `fit: scale-down` never
+// enlarges a smaller original.
+const MEDIA_MAX_WIDTH = 2048;
+const MEDIA_MIN_WIDTH = 64;
+
+function mediaResizeWidth(raw) {
+  const n = Number.parseInt(String(raw ?? ""), 10);
+  if (!Number.isFinite(n) || n <= 0) return 0;
+  return Math.min(MEDIA_MAX_WIDTH, Math.max(MEDIA_MIN_WIDTH, n));
+}
+
+/** Only formats the resizer can emit; anything else means "leave it alone". */
+function mediaResizeFormat(raw) {
+  const v = String(raw ?? "").trim().toLowerCase();
+  if (v === "webp" || v === "avif" || v === "jpeg" || v === "png") return v;
+  if (v === "jpg") return "jpeg";
+  return "";
+}
+
 /**
  * Increment a recording's viewer count, off the request path.
  *
@@ -3782,6 +3806,47 @@ async function handleApi(request, env, url, ctx) {
       const isMediaStream =
         !!rangeHeader || isPlaylist || /\.(ts|m4s|mp4)(\?|$)/i.test(targetObj.pathname);
 
+      // 91dasj / 911tanhua cover CDNs serve AES-encrypted blobs; the resizer
+      // cannot decode those, so they are always passed through untouched.
+      const isAesCoverHost =
+        targetObj.hostname === "biacea.cn" ||
+        targetObj.hostname.endsWith(".biacea.cn") ||
+        targetObj.hostname === "vojggi.cn" ||
+        targetObj.hostname.endsWith(".vojggi.cn") ||
+        targetObj.hostname === "adjykj.com" ||
+        targetObj.hostname.endsWith(".adjykj.com");
+
+      // Resize only static rasters. Animated previews (the hover UX) must keep
+      // their animation, SVG is already resolution-independent, and streams are
+      // handled above.
+      const isAnimatedMedia = /\.gif(\?|$)/i.test(targetUrl) || /-preview\.webp(\?|$)/i.test(targetUrl);
+      const resizeW = mediaResizeWidth(url.searchParams.get("w"));
+      const resizeFmt = mediaResizeFormat(url.searchParams.get("fmt"));
+      // Kill switch: set MEDIA_RESIZE=0 in the Pages environment to serve the
+      // original bytes again without a code change (Image Resizing is billed
+      // per unique transformation, so this must be reversible from the
+      // dashboard).
+      const wantResize =
+        env.MEDIA_RESIZE !== "0" &&
+        !isMediaStream &&
+        !isAesCoverHost &&
+        !isAnimatedMedia &&
+        !/\.svg(\?|$)/i.test(targetObj.pathname) &&
+        (resizeW > 0 || Boolean(resizeFmt));
+      const resizeCf = wantResize
+        ? {
+            cf: {
+              image: {
+                ...(resizeW > 0 ? { width: resizeW, fit: "scale-down" } : {}),
+                ...(resizeFmt ? { format: resizeFmt } : {}),
+              },
+            },
+          }
+        : {};
+      const resizeDebug = wantResize
+        ? `${resizeW > 0 ? `w${resizeW}` : "w-"}${resizeFmt ? `/${resizeFmt}` : ""}`
+        : "";
+
       // ── Live segment fast path ──────────────────────────────────────
       // Serve .ts/.key for the live CDN from the normalized-key edge cache
       // and trigger read-ahead prefetch. Range requests fall through.
@@ -3842,15 +3907,18 @@ async function handleApi(request, env, url, ctx) {
         }
       }
 
+      const upstreamHeaders = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Referer": referer,
+        ...(rangeHeader ? { "Range": rangeHeader } : {}),
+        "Accept": isMediaStream
+          ? "*/*"
+          : "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+      };
+
       let upstreamRes = await fetch(fetchUrl, {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-          "Referer": referer,
-          ...(rangeHeader ? { "Range": rangeHeader } : {}),
-          "Accept": isMediaStream
-            ? "*/*"
-            : "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
-        },
+        headers: upstreamHeaders,
+        ...resizeCf,
         // Only streams get an explicit `cf` override (never edge-cache media
         // bytes). Images keep Cloudflare's default caching -- but under a
         // DIFFERENT cache key.
@@ -3864,6 +3932,12 @@ async function handleApi(request, env, url, ctx) {
         // so they cannot come back.
         ...(isMediaStream ? { cf: { cacheTtl: 0, cacheEverything: false } } : {}),
       });
+
+      // Image Resizing unavailable / over quota / undecodable source: fall back
+      // to the untouched original rather than failing the thumbnail.
+      if (wantResize && !upstreamRes.ok) {
+        upstreamRes = await fetch(fetchUrl, { headers: upstreamHeaders });
+      }
 
       // If upstream failed with 403, retry without Referer header. Several
       // CDNs accept an EMPTY referer but reject every foreign one -- the
@@ -3886,13 +3960,6 @@ async function handleApi(request, env, url, ctx) {
       // serve AES-128-CBC encrypted blobs (content-type binary/octet-stream).
       // Also auto-detect any future rotated octet-stream cover CDN via decrypted magic bytes.
       const upstreamCt = (upstreamRes.headers.get("content-type") || "").toLowerCase();
-      const isAesCoverHost =
-        targetObj.hostname === "biacea.cn" ||
-        targetObj.hostname.endsWith(".biacea.cn") ||
-        targetObj.hostname === "vojggi.cn" ||
-        targetObj.hostname.endsWith(".vojggi.cn") ||
-        targetObj.hostname === "adjykj.com" ||
-        targetObj.hostname.endsWith(".adjykj.com");
       if (upstreamRes.ok && (isAesCoverHost || upstreamCt.includes("octet-stream"))) {
         try {
           const encBuf = new Uint8Array(await upstreamRes.clone().arrayBuffer());
@@ -4000,6 +4067,7 @@ async function handleApi(request, env, url, ctx) {
       headers.set("Cache-Control", "public, max-age=31536000, immutable");
       headers.set("Access-Control-Allow-Origin", "*");
       headers.set("Vary", "Accept");
+      if (resizeDebug) headers.set("X-Media-Resize", resizeDebug);
 
       return new Response(upstreamRes.body, { status: 200, headers });
     } catch {
