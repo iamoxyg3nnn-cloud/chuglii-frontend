@@ -204,8 +204,13 @@ export function VideoPlayer({
   }, []);
 
   useEffect(() => {
-    const onFsChange = () => setFullscreen(Boolean(document.fullscreenElement));
-    document.addEventListener("fullscreenchange", onFsChange);
+    const doc = document as any;
+    // Safari < 16.4 and older Samsung Internet only expose the prefixed
+    // property/event, so the icon used to stick on "Fullscreen" there and the
+    // toggle could only ever request, never exit.
+    const onFsChange = () => setFullscreen(Boolean(doc.fullscreenElement ?? doc.webkitFullscreenElement));
+    doc.addEventListener("fullscreenchange", onFsChange);
+    doc.addEventListener("webkitfullscreenchange", onFsChange);
     const v = videoRef.current as any;
     const onWebkitBegin = () => setFullscreen(true);
     const onWebkitEnd = () => setFullscreen(false);
@@ -214,7 +219,8 @@ export function VideoPlayer({
       v.addEventListener("webkitendfullscreen", onWebkitEnd);
     }
     return () => {
-      document.removeEventListener("fullscreenchange", onFsChange);
+      doc.removeEventListener("fullscreenchange", onFsChange);
+      doc.removeEventListener("webkitfullscreenchange", onFsChange);
       if (v) {
         v.removeEventListener("webkitbeginfullscreen", onWebkitBegin);
         v.removeEventListener("webkitendfullscreen", onWebkitEnd);
@@ -313,12 +319,25 @@ export function VideoPlayer({
   }, [videoRef]);
 
   const toggleFullscreen = useCallback(async () => {
-    const el = containerRef.current; const v = videoRef.current as any; if (!el) return;
+    const el = containerRef.current as any; const v = videoRef.current as any; if (!el) return;
+    const doc = document as any;
     try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else if (el.requestFullscreen) await el.requestFullscreen();
-      else if (v?.webkitEnterFullscreen) v.webkitEnterFullscreen();
-    } catch {}
+      if (doc.fullscreenElement ?? doc.webkitFullscreenElement) {
+        if (doc.exitFullscreen) await doc.exitFullscreen();
+        else doc.webkitExitFullscreen?.();
+        return;
+      }
+      // Unprefixed, then the prefixed element API (Safari <= 16.3, old
+      // Samsung Internet), then iOS, where a div can never be made fullscreen
+      // and only <video> supports it.
+      if (el.requestFullscreen) await el.requestFullscreen();
+      else if (el.webkitRequestFullscreen) el.webkitRequestFullscreen();
+      else v?.webkitEnterFullscreen?.();
+    } catch {
+      // Denied by the embedder's permissions policy: the native video path is
+      // the only thing left (a no-op off iOS).
+      try { v?.webkitEnterFullscreen?.(); } catch { /* nothing left */ }
+    }
   }, [videoRef]);
 
   const togglePiP = useCallback(async () => {

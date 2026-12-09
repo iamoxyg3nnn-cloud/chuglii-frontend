@@ -706,3 +706,14 @@
   border-color: hsl(var(--primary)) !important;
   color: hsl(var(--primary-foreground)) !important;
 }
+
+/* ── Fullscreen players ────────────────────────────────────────────────────
+   A player that goes fullscreen keeps whatever card chrome it had in the page:
+   both players are `rounded-2xl` with a 1px border, so the display corners show
+   notches of page background once the element fills the screen. Chrome and
+   Safari both need their own pseudo-class. */
+:fullscreen,
+:-webkit-full-screen {
+  border-radius: 0 !important;
+  border-width: 0 !important;
+}

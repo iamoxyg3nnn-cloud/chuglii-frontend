@@ -74,6 +74,15 @@ export default function VideoDetail() {
   }, [setLocation]);
   const sessionId = getSessionId();
   const playerRef = useRef<HTMLDivElement>(null);
+  // iPhone Safari has no element-level Fullscreen API at all (a <div> can never
+  // go fullscreen, and HTMLIFrameElement has no webkitEnterFullscreen), so the
+  // button was a dead control there. Only rendered when a path exists.
+  const canFullscreen = useMemo(
+    () => typeof document !== "undefined"
+      && Boolean(document.documentElement.requestFullscreen
+        || (document.documentElement as unknown as { webkitRequestFullscreen?: unknown }).webkitRequestFullscreen),
+    [],
+  );
   const recSectionRef = useRef<HTMLDivElement>(null);
   const { user } = useAuth();
 
@@ -1010,21 +1019,20 @@ export default function VideoDetail() {
                     </div>
                   ) : <div />}
 
-                  {currentServer?.type === "iframe" && (
+                  {currentServer?.type === "iframe" && canFullscreen && (
                     <div className="flex items-center gap-1.5 ml-auto">
                       <button
                         type="button"
                         onClick={() => {
                           const el = playerRef.current as any;
-                          const iframe = el?.querySelector("iframe") as any;
-                          if (document.fullscreenElement) {
-                            document.exitFullscreen().catch(() => {});
+                          const doc = document as any;
+                          if (doc.fullscreenElement ?? doc.webkitFullscreenElement) {
+                            if (doc.exitFullscreen) doc.exitFullscreen().catch(() => {});
+                            else doc.webkitExitFullscreen?.();
                           } else if (el?.requestFullscreen) {
                             el.requestFullscreen().catch(() => {});
-                          } else if (el?.webkitRequestFullscreen) {
-                            el.webkitRequestFullscreen();
-                          } else if (iframe?.webkitEnterFullscreen) {
-                            iframe.webkitEnterFullscreen();
+                          } else {
+                            el?.webkitRequestFullscreen?.();
                           }
                         }}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-medium bg-secondary/60 hover:bg-secondary text-muted-foreground hover:text-foreground border border-border/40 transition-colors cursor-pointer"
