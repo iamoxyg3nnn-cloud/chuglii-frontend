@@ -63,14 +63,18 @@ export interface ContinuousPrefetchOptions {
 const FAR_EAGER_THUMB_CAP = 16;
 
 /**
- * Sprite sheets eagerly warmed per speculative lookahead page. Sheets are the
- * largest media in the catalog (~130 KB each even after the proxy resize), so
- * these stay small: enough that arriving at the next page usually finds the
- * first hover targets warm, without spending megabytes on pages that may
- * never be opened.
+ * Sprite sheets eagerly warmed per speculative lookahead page.
+ *
+ * Zero, deliberately. These sheets are NOT resized by the media proxy — a
+ * `w=`/`fmt=` on /api/media is ignored, so every sheet is the full-size
+ * original (measured 180–435 KB, not the ~130 KB an earlier comment assumed).
+ * Warming 4 + 2 of them for pages the user may never open cost up to ~1.7 MB
+ * and competed with the visible grid, which is the same speculation that was
+ * removed from the home page. Sprites are now warmed by hover intent in
+ * use-hover-preview, exactly where they are actually rendered.
  */
-const NEAR_SPRITE_LIMIT = 4;
-const FAR_SPRITE_LIMIT = 2;
+const NEAR_SPRITE_LIMIT = 0;
+const FAR_SPRITE_LIMIT = 0;
 
 /**
  * Continuous, scroll-aware background prefetch.
@@ -78,11 +82,10 @@ const FAR_SPRITE_LIMIT = 2;
  * Watches a sentinel element (returned as `sentinelRef` — place it at the end
  * of the grid). When the user nears the bottom, it fetches the next pages'
  * metadata IN PARALLEL and warms their media so navigating + hovering is instant:
- *   - the very next page gets its ENTIRE thumbnail set eager (paint-instant)
- *     plus full media (sprites + animated previews);
- *   - near lookahead pages (within `previewDepth`) get full warm
- *     (sprites immediate + previews);
- *   - far lookahead pages get thumbnails + sprites only (no previews).
+ *   - the very next page gets its ENTIRE thumbnail set eager (paint-instant);
+ *   - lookahead pages get thumbnails only. Sprite sheets are hover-only media
+ *     (see NEAR_SPRITE_LIMIT) and animated previews stay stream-on-demand, so
+ *     a lookahead page never costs megabytes the user may never look at.
  *
  * All `prefetchAhead` pages are fetched concurrently (Promise.all) rather than
  * serially, so warming begins in ~1 API RTT instead of `prefetchAhead` RTTs.
