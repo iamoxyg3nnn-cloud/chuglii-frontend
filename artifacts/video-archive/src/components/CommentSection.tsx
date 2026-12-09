@@ -42,15 +42,21 @@ const CommentForm = memo(function CommentForm({ placeholder = "Write a commentâ€
   const [author, setAuthor] = useState("");
   const [content, setContent] = useState("");
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const handleSubmit = useCallback(async (e: React.FormEvent) => {
     e.preventDefault();
     if (!content.trim() || loading) return;
     setLoading(true);
+    setError(null);
     try {
       await onSubmit(author.trim() || "Anonymous", content.trim());
       setContent("");
       if (compact) setAuthor("");
+    } catch {
+      // Previously this rejected into the void: the spinner stopped, the text
+      // looked sent, and the comment was actually lost.
+      setError("Couldn't post that. Please try again.");
     } finally {
       setLoading(false);
     }
@@ -78,6 +84,11 @@ const CommentForm = memo(function CommentForm({ placeholder = "Write a commentâ€
           className="flex-1 bg-secondary border border-border/50 focus:border-primary/50 rounded-lg px-3 py-2 text-xs outline-none transition-all placeholder:text-muted-foreground/40 resize-none"
         />
       </div>
+      {error && (
+        <p role="alert" className="text-[11px] text-destructive/80">
+          {error}
+        </p>
+      )}
       <div className="flex items-center gap-2">
         <button
           type="submit"
@@ -232,7 +243,7 @@ export function CommentSection({ recordingId }: CommentSectionProps) {
   const [sort, setSort] = useState<ListCommentsSort>("new");
   const queryClient = useQueryClient();
 
-  const { data: comments, isLoading } = useListComments(
+  const { data: comments, isLoading, isError, refetch } = useListComments(
     { recording_id: recordingId, sort, session_id: sessionId },
     { query: { enabled: !!recordingId, queryKey: getListCommentsQueryKey({ recording_id: recordingId, sort, session_id: sessionId }) } },
   );
@@ -281,6 +292,7 @@ export function CommentSection({ recordingId }: CommentSectionProps) {
             <button
               key={o.value}
               onClick={() => setSort(o.value)}
+              aria-pressed={sort === o.value}
               className={`px-2.5 py-1 text-[10px] rounded-lg transition-colors ${
                 sort === o.value
                   ? "text-primary border border-primary/30 font-medium"
@@ -316,6 +328,17 @@ export function CommentSection({ recordingId }: CommentSectionProps) {
               </div>
             </div>
           ))
+        ) : isError ? (
+          <div className="py-8 text-center">
+            <p className="text-xs text-muted-foreground/60">Couldn&apos;t load comments.</p>
+            <button
+              type="button"
+              onClick={() => void refetch()}
+              className="mt-2 text-xs font-medium text-primary hover:underline cursor-pointer"
+            >
+              Try again
+            </button>
+          </div>
         ) : comments && comments.length > 0 ? (
           comments.map((comment: Comment) => (
             <CommentNode

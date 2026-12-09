@@ -14,6 +14,13 @@ export type NotifiedNotification = Pick<SoundNotification, "id" | "message" | "t
  * No audio files needed - the sound is synthesized on the fly.
  */
 let sharedCtx: AudioContext | null = null;
+/**
+ * True once the visitor has produced a gesture. Creating or resuming an
+ * AudioContext before that makes Chrome log
+ * "The AudioContext was not allowed to start", so nothing is constructed until
+ * we can legally use it.
+ */
+let audioUnlocked = false;
 
 function getAudioContext(): AudioContext | null {
   try {
@@ -29,6 +36,9 @@ function getAudioContext(): AudioContext | null {
 }
 
 function playNotificationSound() {
+  // No gesture yet: stay silent instead of constructing a suspended context
+  // (which is what produced the console warning on every page load).
+  if (!audioUnlocked) return;
   const ctx = getAudioContext();
   if (!ctx) return;
 
@@ -83,17 +93,14 @@ let unlockBound = false;
  * capture + once so the listener disappears after it fires.
  */
 export function unlockNotificationAudio(): void {
-  try {
-    const ctx = getAudioContext();
-    if (ctx && ctx.state !== "running") void ctx.resume().catch(() => {});
-  } catch {
-    // Web Audio API unavailable - fail quietly.
-  }
-
+  // Nothing to do before the first gesture: building the context here is what
+  // tripped the autoplay warning on mount. The listeners below create it inside
+  // the gesture instead, where the browser allows it.
   if (unlockBound || typeof window === "undefined") return;
   unlockBound = true;
 
   const unlock = () => {
+    audioUnlocked = true;
     try {
       const ctx = getAudioContext();
       if (ctx && ctx.state !== "running") void ctx.resume().catch(() => {});

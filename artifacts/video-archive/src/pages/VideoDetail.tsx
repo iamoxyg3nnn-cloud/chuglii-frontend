@@ -79,11 +79,17 @@ export default function VideoDetail() {
 
   const [playerReloadKey, setPlayerReloadKey] = useState(0);
   const [serverToast, setServerToast] = useState<string | null>(null);
+  // Cross-origin iframes give no reliable "failed" signal, so a dead embed is
+  // an indefinite black box. After ~10 s we surface the two actions that help.
+  const [playerSlow, setPlayerSlow] = useState(false);
 
   const [activeServer, setActiveServer] = useState(() => {
     if (typeof window === "undefined") return 0;
     const stored = sessionStorage.getItem("vserver");
-    return stored ? parseInt(stored, 10) : 0;
+    const parsed = stored ? Number.parseInt(stored, 10) : 0;
+    // A junk sessionStorage value used to yield NaN, which matches no server
+    // button (so nothing looked selected) and made index lookups undefined.
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
   });
   const [bookmarked, setBookmarked] = useState(false);
   const bookmarkedRef = useRef(false);
@@ -391,7 +397,12 @@ export default function VideoDetail() {
   }, [video?.thumbnail_url]);
 
   const safeEmbedSource = safeExternalUrl(video?.embed_url);
-  const servers = deriveServers(video?.embed_url, video?.links);
+  // Memoized: a fresh array every render recreated handleSelectServer /
+  // handleNextServer (and their consumers) on every hover and state change.
+  const servers = useMemo(
+    () => deriveServers(video?.embed_url, video?.links),
+    [video?.embed_url, video?.links],
+  );
   const currentServer = servers[activeServer] ?? servers[0];
 
   const handleSelectServer = useCallback((index: number) => {
@@ -416,6 +427,18 @@ export default function VideoDetail() {
     setServerToast(`Reloading ${currentServer?.label || "Player"}...`);
     setTimeout(() => setServerToast(null), 2000);
   }, [currentServer?.label]);
+
+  // Arm the "player not loading" hint for iframe sources; reset whenever the
+  // source or reload generation changes so a working switch never shows it.
+  useEffect(() => {
+    if (currentServer?.type !== "iframe") {
+      setPlayerSlow(false);
+      return;
+    }
+    setPlayerSlow(false);
+    const timer = window.setTimeout(() => setPlayerSlow(true), 10_000);
+    return () => window.clearTimeout(timer);
+  }, [currentServer?.src, currentServer?.type, playerReloadKey]);
 
   /**
    * Universal next-video advance:
@@ -487,9 +510,17 @@ export default function VideoDetail() {
   }, [effectiveNext, handleAdvance]);
 
   // Count estimated watch time only while the video is active
-  useWatchProgress({ video, durationSeconds: video?.duration, isActive: !!video && currentServer?.type === "iframe" });
+  // `effectiveDuration` falls back to a filesize-derived estimate when the
+  // recording has no duration row. Passing raw `video.duration` here silently
+  // dropped that estimate and left watch progress stuck on the 10-minute
+  // default for those recordings.
+  useWatchProgress({ video, durationSeconds: effectiveDuration, isActive: !!video && currentServer?.type === "iframe" });
 
-  const posterUrl = video?.sprite_url || video?.thumbnail_url;
+  // Prefer the still frame: `sprite_url` is a 16-frame contact sheet and reads
+  // as a grid anywhere it is shown at full size. Resolve the proxy URL once
+  // instead of calling proxyUrl() three times per render.
+  const posterUrl = video?.thumbnail_url || video?.sprite_url;
+  const posterProxy = useMemo(() => proxyUrl(posterUrl), [posterUrl]);
 
   // Public, indexable detail-page metadata. RouteSeoMeta supplies a generic
   // fallback while the recording request is in flight; this upgrade runs as
@@ -808,6 +839,18 @@ export default function VideoDetail() {
         <div className="grid grid-cols-1 lg:grid-cols-[1fr_300px] gap-8">
           {/* Main column */}
           <div className="space-y-4 min-w-0">
+            {/* The page had no <h1> at all — the performer name is an <a>, so
+                screen readers and crawlers had no heading for the page and the
+                descriptive title only existed in <title>. Visually hidden so the
+                established layout is untouched. */}
+            <h1 className="sr-only">
+              {video
+                ? video.room_title && video.room_title !== video.username
+                  ? `${video.username}: ${video.room_title}`
+                  : `${video.username} — ${video.filename}`
+                : "Recording"}
+            </h1>
+
             {/* Ad above the player */}
             <AdLeaderboard />
 
@@ -842,7 +885,7 @@ export default function VideoDetail() {
                       {posterUrl && (
                         <div
                           className="absolute inset-0 bg-cover bg-center opacity-15 blur-2xl scale-110 pointer-events-none"
-                          style={{ backgroundImage: `url(${proxyUrl(posterUrl)})` }}
+                          style={{ backgroundImage: `url(${posterProxy})` }}
                         />
                       )}
                       <div className="absolute inset-0 bg-radial from-transparent via-black/60 to-black pointer-events-none" />
@@ -897,9 +940,9 @@ export default function VideoDetail() {
                         </div>
                       </div>
                     </div>
-                  ) : proxyUrl(posterUrl) ? (
+                  ) : posterProxy ? (
                     <OptimizedImage
-                      src={proxyUrl(posterUrl)!}
+                      src={posterProxy}
                       alt={video.filename}
                       className="w-full h-full object-contain"
                       containerClassName="w-full h-full"
@@ -917,6 +960,33 @@ export default function VideoDetail() {
                   )}
                 </div>
 
+                {/* Recovery hint for a slow / blocked / dead embed */}
+                {playerSlow && currentServer?.type === "iframe" && (
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-lg border border-border/50 bg-secondary/60 px-3 py-1.5 text-[11px] text-muted-foreground">
+                    <Info size={12} weight="bold" className="shrink-0 text-muted-foreground/70" />
+                    <span className="font-medium text-foreground/80">Player not loading?</span>
+                    <button
+                      type="button"
+                      onClick={handleReloadPlayer}
+                      className="font-medium text-primary hover:underline cursor-pointer"
+                    >
+                      Reload
+                    </button>
+                    {servers.length > 1 && (
+                      <>
+                        <span className="text-border">·</span>
+                        <button
+                          type="button"
+                          onClick={handleNextServer}
+                          className="font-medium text-primary hover:underline cursor-pointer"
+                        >
+                          Try {servers[(activeServer + 1) % servers.length]?.label}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+
                 {/* Source Selector & Quick Actions */}
                 <div className="flex items-center justify-between gap-2 pt-1 text-xs text-muted-foreground flex-wrap">
                   {servers.length > 1 ? (
@@ -926,6 +996,7 @@ export default function VideoDetail() {
                         <button
                           key={i}
                           onClick={() => handleSelectServer(i)}
+                          aria-pressed={activeServer === i}
                           className={cn(
                             "px-2.5 py-1 rounded-lg text-xs font-medium transition-colors cursor-pointer",
                             activeServer === i
@@ -1327,9 +1398,9 @@ export default function VideoDetail() {
             <AdBanner file="half-page-300x600" breakpoint="lg" />
 
             <div className="flex items-center justify-between">
-              <p className="text-xs font-semibold text-foreground">
+              <h2 className="text-xs font-semibold text-foreground">
                 More from {video?.username ?? "this performer"}
-              </p>
+              </h2>
             </div>
 
             {samePerformerLoading ? (
@@ -1355,7 +1426,7 @@ export default function VideoDetail() {
                           <OptimizedImage
                             src={proxyUrl(rec.thumbnail_url)!}
                             alt={rec.username}
-                            fetchPriority={i < 10 ? "high" : undefined}
+                            fetchPriority={i < 2 ? "high" : undefined}
                             width="thumb"
                             className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
                             containerClassName="w-full h-full"
