@@ -69,7 +69,6 @@ export function useHoverPreview({
     dlog("hoverpreview", "init", { thumbnailUrl, previewUrl, spriteUrl, enabled });
   }
   const [isHovered, setIsHovered] = useState(false);
-  const intersectionPreloadedRef = useRef(false);
   const enterTimer = useRef<number | null>(null);
   const viewportElementRef = useRef<HTMLDivElement | null>(null);
   const intentDelay = 90;
@@ -78,43 +77,25 @@ export function useHoverPreview({
   // still uses the proxied `previewUrl`.
   const inspectUrl = getInspectUrl(previewUrl);
 
-  // Reset preload flag when the preview or sprite URL changes so the new
-  // URL gets preloaded when the card re-enters the viewport.
-  useEffect(() => {
-    intersectionPreloadedRef.current = false;
-  }, [previewUrl, spriteUrl]);
-
-  useEffect(() => {
-    const el = viewportElementRef.current;
-    if (!el || !enabled || intersectionPreloadedRef.current) return;
-
-    if (debugEnabled()) {
-      dlog("hoverpreview", "viewport attached", { previewUrl, spriteUrl });
+  // Sprite sheets are only ever shown on hover, so they are now warmed by
+  // actual pointer intent (below) instead of by an IntersectionObserver that
+  // fired `preloadImage(spriteUrl, { immediate: true })` for every card
+  // within 400px of the viewport. Those sheets are full-size originals
+  // (~180-435 KB each, the media proxy does not resize them) and a home page
+  // holds 12+ cards, so the observer pulled ~3 MB of speculative sprite bytes
+  // on first paint and starved the visible grid for 5-10 s. Pointer-intent
+  // warming costs nothing until a real hover, and the edge cache still makes
+  // the very first hover fast for repeat visitors.
+  const warmSprite = useCallback(() => {
+    if (spriteUrl && isReachablePreviewUrl(spriteUrl)) {
+      preloadImage(spriteUrl, { immediate: true });
     }
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting && !intersectionPreloadedRef.current) {
-            intersectionPreloadedRef.current = true;
-            if (spriteUrl && isReachablePreviewUrl(spriteUrl)) {
-              preloadImage(spriteUrl, { immediate: true });
-            }
-            observer.disconnect();
-            break;
-          }
-        }
-      },
-      { rootMargin: isConnectionConstrained() ? "200px" : "400px" }
-    );
-
-    observer.observe(el);
-    return () => observer.disconnect();
-  }, [enabled, previewUrl, spriteUrl]);
+  }, [spriteUrl]);
 
   const onMouseEnter = useCallback(() => {
     if (debugEnabled()) dlog("hoverpreview", "onMouseEnter", { enabled, intentDelay });
     if (!enabled) return;
+    warmSprite();
     if (previewUrl && (isReachablePreviewUrl(previewUrl) || isCatboxAnimatedPreviewUrl(previewUrl))) {
       preloadPreviewMedia(previewUrl, true);
     }
@@ -123,7 +104,7 @@ export function useHoverPreview({
       if (debugEnabled()) dlog("hoverpreview", "hover timeout -> setIsHovered(true)");
       setIsHovered(true);
     }, intentDelay);
-  }, [enabled, intentDelay, previewUrl]);
+  }, [enabled, intentDelay, previewUrl, warmSprite]);
 
   const onMouseLeave = useCallback(() => {
     if (debugEnabled()) dlog("hoverpreview", "onMouseLeave");
@@ -137,8 +118,9 @@ export function useHoverPreview({
   const onFocus = useCallback(() => {
     if (debugEnabled()) dlog("hoverpreview", "onFocus");
     if (!enabled) return;
+    warmSprite();
     setIsHovered(true);
-  }, [enabled]);
+  }, [enabled, warmSprite]);
 
   const onBlur = useCallback(() => {
     if (debugEnabled()) dlog("hoverpreview", "onBlur");

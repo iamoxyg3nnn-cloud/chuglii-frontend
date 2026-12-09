@@ -28,10 +28,13 @@ export function usePreloadRecordings(recordings: RecordingLike[] | null | undefi
     const limited = isConnectionConstrained() ? warmable.slice(0, 3) : warmable;
     preloadRecordingMedia(limited, {
       // Prioritize first-screen thumbnails so the first scroll doesn't wait
-      // for lazy <img> requests to begin. Sprite warming follows thumbnails.
+      // for lazy <img> requests to begin. Sprites are NOT warmed here: a
+      // sheet is a full-size original (~180-435 KB) that is only rendered on
+      // hover, so use-hover-preview now warms it on pointer intent instead of
+      // speculatively on page load.
       immediate: true,
       priority: 3,
-      spriteLimit: 3,
+      spriteLimit: 0,
       skipThumbnails: false,
       skipPreviews: true,
     });

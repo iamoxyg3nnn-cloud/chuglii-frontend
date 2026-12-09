@@ -221,3 +221,60 @@ drop an index based on an empty counter immediately after deployment.
 - A cache cannot make a slow uncached query safe at arbitrary concurrency. Test with
   realistic read/write mix and cache-cold bursts before making any claim about
   millions of concurrent users.
+
+---
+
+# Follow-up pass — 2026-12-09 (live-site measurements)
+
+## What was actually slow (measured against https://chuglii.in)
+
+A cold browser load of the home page transferred **3.85 MB** and kept pulling
+media for ~10 s after first paint. Resource timing showed the cause:
+**~12 sprite sheets at 170–435 KB each** (the media proxy does not resize, so
+every `w=`/`fmt=` on `/api/media` is a no-op) were fetched in parallel with the
+visible thumbnails. Timeline: FCP 2.1 s, DOMContentLoaded 4.1 s, and 4–10 s
+per sprite.
+
+The API was the second cause. Every handler already sets
+`Cache-Control: public, s-maxage=…`, but Cloudflare Pages does **not** edge-cache
+responses produced by `public/_worker.js`, so `cf-cache-status` stayed
+`DYNAMIC`. Each of the six catalogue calls on the home page was a live round
+trip to the self-hosted Supabase origin (measured 1.3–3.3 s each; even
+`select=id&limit=1` took 0.6–1.2 s). The service worker then made it worse by
+using *network-first* for those JSON requests, so repeat visits also blocked on
+the origin.
+
+## Changes
+
+1. `src/hooks/use-hover-preview.ts` — sprite sheets are warmed on pointer
+   intent (`mouseenter`/`focus`), not by an `IntersectionObserver` that preloaded
+   a full-size sheet for every card within 400 px of the viewport. This removes
+   ~3 MB of speculative downloads from first paint.
+2. `src/hooks/use-preload-recordings.ts`, `src/lib/catalog-warmer.ts` — no
+   longer speculatively warm sprite sheets (thumbnails only). Sprites render
+   only on hover.
+3. `public/_worker.js` — `handleApiEdgeCached()` stores public GET JSON in
+   `caches.default` using the handler's own `s-maxage`, and serves stale copies
+   immediately while revalidating in the background. Requests carrying
+   `Authorization` (or a Supabase/session cookie) and media/stream paths bypass
+   it; the handler's original `Cache-Control` is restored for the browser.
+   `/api/premium/config` now sets a shared-cache TTL too.
+4. `public/sw.js` — public API JSON switched from network-first to
+   stale-while-revalidate (15 min), so navigation paints from disk instead of
+   waiting on the origin. Sensitive paths stay uncached.
+5. `index.html` — Google Fonts sheet is non-blocking and trimmed to the two
+   families the UI renders (`Inter` 400/600, `Montserrat Alternates` 400/700).
+   `Montserrat` and the unused weights were removed.
+
+## Verification
+
+- `tsc -p tsconfig.json --noEmit` — clean.
+- `node --check` on `_worker.js` and `sw.js` — clean.
+- Edge-cache behaviour exercised with a Node harness against the real worker
+  module (miss → hit with zero origin calls, auth bypass, stale-then-revalidate).
+- Service-worker cache behaviour exercised with a `node:vm` harness (fresh entry
+  served from disk, private/no-store never stored, sensitive paths bypassed,
+  stale-offline rejected). `service-worker-api-cache.test.ts` updated to match.
+- The full `vite build` could not run on the local Windows/OneDrive checkout
+  (`esbuild` fails to load `vite.config.ts` before any source is read — a
+  pre-existing environment issue); CI builds on Ubuntu.

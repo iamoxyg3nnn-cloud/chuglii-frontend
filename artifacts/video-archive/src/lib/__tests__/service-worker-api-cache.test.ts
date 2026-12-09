@@ -3,9 +3,10 @@ import { runInNewContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 
 const workerSource = readFileSync(new URL("../../../public/sw.js", import.meta.url), "utf8");
-const API_TTL_MS = 5 * 60_000;
+const API_TTL_MS = 15 * 60_000;
 
 function bootWorker(fetchImpl: typeof fetch, now = Date.now(), existingCacheNames: string[] = []) {
+  background.length = 0;
   const listeners = new Map<string, (event: any) => void>();
   const entries = new Map<string, Response>();
   const cache = {
@@ -55,6 +56,8 @@ function bootWorker(fetchImpl: typeof fetch, now = Date.now(), existingCacheName
   return { fetchHandler: listeners.get("fetch")!, listeners, caches, cache, entries, deletedCacheNames };
 }
 
+const background: Promise<unknown>[] = [];
+
 function dispatchFetch(fetchHandler: (event: any) => void, request: Request) {
   let responsePromise: Promise<Response> | undefined;
   fetchHandler({
@@ -62,8 +65,19 @@ function dispatchFetch(fetchHandler: (event: any) => void, request: Request) {
     respondWith: (response: Promise<Response>) => {
       responsePromise = response;
     },
+    // Real FetchEvents always expose waitUntil; SWR hands it the background
+    // revalidation promise. Collect them so tests can await the refresh.
+    waitUntil: (promise: Promise<unknown>) => {
+      background.push(promise);
+    },
   });
   return responsePromise;
+}
+
+async function flushBackground() {
+  while (background.length) {
+    await background.shift();
+  }
 }
 
 describe("service-worker API cache privacy and freshness", () => {
@@ -93,7 +107,7 @@ describe("service-worker API cache privacy and freshness", () => {
     expect(caches.open).not.toHaveBeenCalled();
   });
 
-  it("keeps public JSON GET requests eligible for network-first caching", async () => {
+  it("caches public JSON GET requests on the first (cache-miss) fetch", async () => {
     const fetchImpl = vi.fn(async () =>
       new Response("public", { status: 200, headers: { "content-type": "application/json" } }),
     );
@@ -105,10 +119,33 @@ describe("service-worker API cache privacy and freshness", () => {
     const responsePromise = dispatchFetch(fetchHandler, request);
     expect(responsePromise).toBeDefined();
     const response = await responsePromise!;
-    await Promise.resolve();
+    await flushBackground();
 
     expect(response.status).toBe(200);
     expect(cache.put).toHaveBeenCalledTimes(1);
+  });
+
+  it("serves a fresh cache entry immediately without waiting on the network", async () => {
+    const now = Date.now();
+    const fetchImpl = vi.fn(async () =>
+      new Response("revalidated", { headers: { "content-type": "application/json" } }),
+    );
+    const { fetchHandler, entries } = bootWorker(fetchImpl, now);
+    const request = new Request("https://vault.test/api/recordings", {
+      headers: { accept: "application/json" },
+    });
+    entries.set(
+      request.url,
+      new Response("cached", {
+        headers: { "content-type": "application/json", "sw-cached-at": String(now - 1_000) },
+      }),
+    );
+
+    const response = await dispatchFetch(fetchHandler, request)!;
+    // Answered from disk while the refresh runs in the background.
+    expect(await response.text()).toBe("cached");
+    await flushBackground();
+    expect(entries.get(request.url)).toBeDefined();
   });
 
   it("does not cache responses marked private or no-store", async () => {
@@ -149,8 +186,17 @@ describe("service-worker API cache privacy and freshness", () => {
     });
 
     await dispatchFetch(fetchHandler, request)!;
-    await Promise.resolve();
+    await flushBackground();
     expect(entries.has(request.url)).toBe(true);
+
+    // Age the snapshot past the SWR window so the next request revalidates
+    // against the network (a fresh entry would be served from disk).
+    entries.set(
+      request.url,
+      new Response("public", {
+        headers: { "cache-control": "public", "sw-cached-at": String(now - API_TTL_MS - 1) },
+      }),
+    );
 
     const privateResponse = await dispatchFetch(fetchHandler, request)!;
     expect(await privateResponse.text()).toBe("private");
@@ -219,12 +265,12 @@ describe("service-worker API cache privacy and freshness", () => {
     expect(deletedCacheNames).not.toContain("vault-images-v7");
   });
 
-  it("rejects and deletes stale cached responses older than five minutes", async () => {
+  it("serves an expired snapshot rather than an error when the network fails", async () => {
     const now = Date.now();
     const fetchImpl = vi.fn(async () => {
       throw new TypeError("offline");
     });
-    const { fetchHandler, cache, entries } = bootWorker(fetchImpl, now);
+    const { fetchHandler, entries } = bootWorker(fetchImpl, now);
     const request = new Request("https://vault.test/api/recordings", {
       headers: { accept: "application/json" },
     });
@@ -235,6 +281,22 @@ describe("service-worker API cache privacy and freshness", () => {
 
     const responsePromise = dispatchFetch(fetchHandler, request);
     const response = await responsePromise!;
+
+    expect(response.status).toBe(200);
+    expect(await response.text()).toBe("stale");
+  });
+
+  it("rejects and discards an untagged legacy snapshot when offline", async () => {
+    const fetchImpl = vi.fn(async () => {
+      throw new TypeError("offline");
+    });
+    const { fetchHandler, cache, entries } = bootWorker(fetchImpl);
+    const request = new Request("https://vault.test/api/recordings", {
+      headers: { accept: "application/json" },
+    });
+    entries.set(request.url, new Response("legacy"));
+
+    const response = await dispatchFetch(fetchHandler, request)!;
 
     expect(response.status).toBe(503);
     expect(cache.delete).toHaveBeenCalledTimes(1);

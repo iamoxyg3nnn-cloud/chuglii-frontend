@@ -166,7 +166,10 @@ export async function startCatalogWarmup(): Promise<void> {
         if (rec.sprite_url) spritesLoaded += 1;
       }
       preloadRecordingMedia(data.slice(0, 12), {
-        spriteLimit: 8,
+        // Sprite sheets are full-size originals and only render on hover; a
+        // couple of warm sheets after idle is enough, and hover-intent warming
+        // (use-hover-preview) covers the rest without spending megabytes.
+        spriteLimit: 2,
         skipThumbnails: true,
         skipPreviews: true,
       });

@@ -2497,6 +2497,144 @@ async function handleSocialEmbed(request, env, url) {
   return null;
 }
 
+// ─── Edge cache for public GET /api JSON ─────────────────────────────────────
+// Cloudflare Pages runs _worker.js as an origin: the responses it generates are
+// NEVER stored in the edge cache automatically, so the `s-maxage=60` every
+// handler already sets was inert. Every visitor therefore paid a 1-3 s round
+// trip to the self-hosted Supabase origin for the catalogue, and a home page
+// makes six such calls. These helpers store handler output in caches.default
+// and serve it instantly, with stale-while-revalidate so a hit never waits on
+// the origin.
+
+// Paths that must never be wrapped: streaming/media bodies, and the resolve
+// endpoints that already own a bespoke, shorter cache.
+const API_EDGE_BYPASS = [
+  "/api/media",
+  "/api/player",
+  "/api/preview/",
+  "/api/live/thumb",
+  "/api/live/live-thumb",
+  // Owns its own 15 s caches.default entry under the same URL key; wrapping it
+  // here would have two layers fighting over one cache key.
+  "/api/live/resolve",
+];
+
+function apiEdgeBypassed(path) {
+  return API_EDGE_BYPASS.some((p) => path === p || path.startsWith(p.endsWith("/") ? p : `${p}/`) || path === p.replace(/\/$/, ""));
+}
+
+/** Seconds the handler declared via s-maxage (or max-age) — 0 means "do not cache". */
+function apiEdgeTtl(res) {
+  const cc = res.headers.get("cache-control") || "";
+  if (/\bno-store\b|\bprivate\b|\bno-cache\b/i.test(cc)) return 0;
+  const sm = cc.match(/s-maxage=(\d+)/i);
+  const m = cc.match(/(?:^|,)\s*max-age=(\d+)/i);
+  const ttl = Number(sm ? sm[1] : m ? m[1] : 0);
+  return Number.isFinite(ttl) && ttl > 0 ? ttl : 0;
+}
+
+function apiEdgeSwr(res) {
+  const cc = res.headers.get("cache-control") || "";
+  const m = cc.match(/stale-while-revalidate=(\d+)/i);
+  return m ? Number(m[1]) : 0;
+}
+
+/** Store a copy of a JSON handler response under our own TTL metadata. */
+async function storeApiEdge(cache, key, res) {
+  try {
+    if (!res || res.status !== 200) return;
+    const ttl = apiEdgeTtl(res);
+    if (!ttl) return;
+    if (!(res.headers.get("content-type") || "").includes("application/json")) return;
+    const swr = apiEdgeSwr(res);
+    const headers = new Headers(res.headers);
+    // Remember the handler's own directive so a browser hit is not upgraded
+    // to a long `max-age` and asked to sit on stale JSON for far longer than
+    // the handler intended. The stored copy carries a max-age only so the
+    // Workers Cache API keeps it long enough to serve stale.
+    headers.set("x-edge-orig-cc", res.headers.get("cache-control") || `public, s-maxage=${ttl}`);
+    headers.set("x-edge-cached-at", String(Date.now()));
+    headers.set("x-edge-ttl", String(ttl));
+    headers.set("x-edge-swr", String(swr));
+    headers.set("Cache-Control", `public, max-age=${ttl + swr}`);
+    const body = await res.arrayBuffer();
+    await cache.put(key, new Response(body, { status: 200, headers }));
+  } catch {
+    /* cache writes are best-effort */
+  }
+}
+
+function apiEdgeResponse(res, state) {
+  const h = new Headers(res.headers);
+  h.set("x-edge-cache", state);
+  h.set("Access-Control-Allow-Origin", "*");
+  // Restore the handler's original caching directive for the client.
+  const orig = h.get("x-edge-orig-cc");
+  if (orig) h.set("Cache-Control", orig);
+  for (const meta of ["x-edge-orig-cc", "x-edge-cached-at", "x-edge-ttl", "x-edge-swr"]) {
+    h.delete(meta);
+  }
+  return new Response(res.body, { status: res.status, statusText: res.statusText, headers: h });
+}
+
+/**
+ * Session-bearing cookies must not share a cached response. Cloudflare may set
+ * its own `__cf_bm` cookie on every browser request, so a blanket "any cookie"
+ * check silently disabled caching for real users (curl has no cookies — which
+ * is exactly why that bug would pass a smoke test). Only auth cookies count.
+ */
+function hasSessionCookie(request) {
+  const cookie = request.headers.get("cookie");
+  if (!cookie) return false;
+  return /(?:^|;\s*)(?:sb-[^=;]+|session|supabase-[^=;]+)=/i.test(cookie);
+}
+
+async function handleApiEdgeCached(request, env, url, ctx) {
+  const path = url.pathname.replace(/\/+$/, "");
+  const cacheable =
+    request.method === "GET" &&
+    !request.headers.has("authorization") &&
+    !hasSessionCookie(request) &&
+    !apiEdgeBypassed(path);
+
+  if (!cacheable) return handleApi(request, env, url, ctx);
+
+  const cache = caches.default;
+  const key = new Request(url.toString(), { method: "GET" });
+
+  try {
+    const hit = await cache.match(key);
+    if (hit) {
+      const cachedAt = Number(hit.headers.get("x-edge-cached-at") || 0);
+      const ttl = Number(hit.headers.get("x-edge-ttl") || 0) * 1000;
+      const swr = Number(hit.headers.get("x-edge-swr") || 0) * 1000;
+      const age = Date.now() - cachedAt;
+      if (ttl > 0 && age <= ttl) {
+        return apiEdgeResponse(hit, "HIT");
+      }
+      if (ttl > 0 && age <= ttl + swr) {
+        // Stale-but-usable: answer immediately, refresh in the background.
+        if (ctx) {
+          ctx.waitUntil(
+            handleApi(request, env, url, ctx)
+              .then((fresh) => storeApiEdge(cache, key, fresh))
+              .catch(() => {}),
+          );
+        }
+        return apiEdgeResponse(hit, "STALE");
+      }
+    }
+  } catch {
+    /* cache read failure — fall through to origin */
+  }
+
+  const res = await handleApi(request, env, url, ctx);
+  if (ctx && res && res.status === 200) {
+    ctx.waitUntil(storeApiEdge(cache, key, res.clone()));
+  }
+  return res;
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -2506,10 +2644,10 @@ export default {
       return new Response(null, { status: 204, headers: CORS_HEADERS });
     }
 
-    // 2. Route /api/* requests
+    // 2. Route /api/* requests (public GET JSON goes through the edge cache)
     if (url.pathname.startsWith("/api/")) {
       try {
-        return await handleApi(request, env, url, ctx);
+        return await handleApiEdgeCached(request, env, url, ctx);
       } catch (err) {
         return errorResponse(err, 500);
       }
@@ -6193,7 +6331,11 @@ async function resolveHotScopesEmbed(targetUrl, searchParams) {
   // GET /api/premium/config
   if (path === "/api/premium/config") {
     const settings = await readPremiumSettings(supabaseUrl, postgrestHeaders);
-    return jsonResponse({ ...settings, checkout_configured: false });
+    // Public, site-wide config that changes a handful of times a year. Without
+    // a shared-cache TTL every page load paid a full origin round trip for it.
+    return jsonResponse({ ...settings, checkout_configured: false }, 200, {
+      "Cache-Control": "public, s-maxage=300, stale-while-revalidate=600",
+    });
   }
 
   // ─── Account / user-data API ────────────────────────────────────────────

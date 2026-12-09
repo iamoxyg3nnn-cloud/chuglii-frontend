@@ -2,9 +2,9 @@
 // v9: removed dead staleWhileRevalidate handler (mediaCacheFirst covers it)
 
 const IMAGE_CACHE = "vault-images-v7";
-const API_CACHE = "vault-api-v2";
+const API_CACHE = "vault-api-v3";
 const IMAGE_MAX_ENTRIES = 10000;
-const API_TTL = 5 * 60_000; // 5 minutes — API data changes more often than images
+const API_TTL = 15 * 60_000; // 15 minutes — served stale instantly, refreshed in background
 
 // Tiered TTLs — different asset types have different staleness tolerances.
 // These deliberately match the origin's own contract: /api/media responds with
@@ -216,44 +216,64 @@ async function cacheResponse(cache, request, response) {
   }
 }
 
-// ─── API cache (network-first, fallback to cache on failure) ──────────────
+// ─── API cache (stale-while-revalidate) ──────────────────────────────────
+// Network-first was pathological against this origin: the catalogue API lives
+// on a self-hosted Supabase that answers in 1-3 s, so every navigation blocked
+// on the network even though the identical JSON was already on disk. Serve the
+// cached snapshot immediately and refresh it in the background instead, so a
+// repeat visit paints from disk in a few milliseconds.
 
-async function networkFirstWithCache(request) {
+async function refreshApiCache(request, cache) {
+  const response = await fetch(request);
+  const cacheControl = response.headers.get("cache-control") || "";
+  const vary = response.headers.get("vary") || "";
+  const requiresRevalidation =
+    /\b(?:private|no-store|no-cache|must-revalidate)\b/i.test(cacheControl) ||
+    /(?:^|,)\s*max-age\s*=\s*0(?:,|$)/i.test(cacheControl);
+  const isCacheable = !requiresRevalidation && vary.trim() !== "*";
+
+  if (response.ok && isCacheable) {
+    // Clone and cache only responses that explicitly permit shared caching.
+    const tagged = new Response(response.clone().body, {
+      status: response.status,
+      headers: new Headers(response.headers),
+    });
+    tagged.headers.set("sw-cached-at", String(Date.now()));
+    await cache.put(request, tagged).catch(() => {});
+  } else if (!isCacheable) {
+    // If a response changes from public to private/no-cache, remove any
+    // earlier public snapshot so a later request cannot revive it.
+    await cache.delete(request).catch(() => {});
+  }
+  return response;
+}
+
+async function staleWhileRevalidate(request, event) {
   const cache = await caches.open(API_CACHE);
-  try {
-    const response = await fetch(request, { cache: "no-cache" });
-    const cacheControl = response.headers.get("cache-control") || "";
-    const vary = response.headers.get("vary") || "";
-    const requiresRevalidation =
-      /\b(?:private|no-store|no-cache|must-revalidate)\b/i.test(cacheControl) ||
-      /(?:^|,)\s*max-age\s*=\s*0(?:,|$)/i.test(cacheControl);
-    const isCacheable = !requiresRevalidation && vary.trim() !== "*";
+  const cached = await cache.match(request);
 
-    if (response.ok && isCacheable) {
-      // Clone and cache only responses that explicitly permit shared caching.
-      const tagged = new Response(response.clone().body, {
-        status: response.status,
-        headers: new Headers(response.headers),
-      });
-      tagged.headers.set("sw-cached-at", String(Date.now()));
-      cache.put(request, tagged).catch(() => {});
-    } else if (!isCacheable) {
-      // If a response changes from public to private/no-cache, remove any
-      // earlier public snapshot so a later offline request cannot revive it.
-      await cache.delete(request).catch(() => {});
+  if (cached) {
+    const cachedAt = Number(cached.headers.get("sw-cached-at") || 0);
+    const age = Date.now() - cachedAt;
+    if (cachedAt > 0 && age >= 0 && age <= API_TTL) {
+      // Answer from disk now; revalidate behind the user's back.
+      const refresh = refreshApiCache(request, cache).catch(() => {});
+      if (event && typeof event.waitUntil === "function") event.waitUntil(refresh);
+      return cached;
     }
-    return response;
+  }
+
+  try {
+    return await refreshApiCache(request, cache);
   } catch {
-    // Offline fallback is deliberately short-lived. Never resurrect stale API
-    // snapshots indefinitely, and discard legacy/untagged entries.
-    const cached = await cache.match(request);
+    // Network failed. An expired-but-real catalogue snapshot beats an error
+    // page on a slow origin, so serve it — but only a tagged, previously
+    // verified snapshot; anything legacy/untagged is discarded instead.
     if (cached) {
       const cachedAt = Number(cached.headers.get("sw-cached-at") || 0);
-      const age = Date.now() - cachedAt;
-      if (cachedAt > 0 && age >= 0 && age <= API_TTL) return cached;
-      await cache.delete(request);
+      if (cachedAt > 0) return cached;
+      await cache.delete(request).catch(() => {});
     }
-    // Return a simple JSON error so the app can handle it gracefully.
     return new Response(JSON.stringify({ error: "offline" }), {
       status: 503,
       headers: { "Content-Type": "application/json" },
@@ -284,7 +304,7 @@ self.addEventListener("fetch", (event) => {
     request.headers.get("accept")?.includes("application/json");
 
   if (isApiRequest && !isSensitiveApiRequest) {
-    event.respondWith(networkFirstWithCache(request));
+    event.respondWith(staleWhileRevalidate(request, event));
     return;
   }
 
