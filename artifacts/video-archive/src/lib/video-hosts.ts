@@ -143,10 +143,11 @@ export function isEmbedUrl(url: string): boolean {
     if (hostname.includes("streamain")) {
       return false;
     }
-    // VikingFile: the "/f/{code}" watch page is what the host's own embed
-    // snippet iframes, and it carries no X-Frame-Options / frame busting.
+    // VikingFile: "/f/{code}" is a full file/watch webpage (there is no
+    // video-only /e/ or /embed/ player), so iframing it renders the entire
+    // website inside the player. Open it top-level like other watch-page hosts.
     if (isVikingFileHost(hostname)) {
-      return true;
+      return false;
     }
     // Path-based detection for common embed patterns
     if (pathname.includes("/e/") || pathname.includes("/embed/") || pathname.includes("/player/") || pathname.includes("/v/")) {

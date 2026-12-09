@@ -98,9 +98,9 @@ describe("isEmbedUrl", () => {
     expect(isEmbedUrl("https://streamain.com/en/AbC123/watch")).toBe(false);
   });
 
-  it("embeds VikingFile's /f/ watch page, which is what its own embed snippet iframes", () => {
-    expect(isEmbedUrl("https://vikingfile.com/f/wR3fvsPvHJ")).toBe(true);
-    expect(isEmbedUrl("https://vik1ngf1le.online/f/wR3fvsPvHJ")).toBe(true);
+  it("treats VikingFile's /f/ watch page as link-only (full webpage, no video-only embed)", () => {
+    expect(isEmbedUrl("https://vikingfile.com/f/wR3fvsPvHJ")).toBe(false);
+    expect(isEmbedUrl("https://vik1ngf1le.online/f/wR3fvsPvHJ")).toBe(false);
   });
 
   it("recognizes path-based embed indicators", () => {
@@ -114,7 +114,7 @@ describe("isEmbedUrl", () => {
 });
 
 describe("deriveServers", () => {
-  it("derives an in-page iframe server for VikingFile links", () => {
+  it("derives a link server for VikingFile links so the full website is not iframed", () => {
     const servers = deriveServers(null, {
       VikingFile: "https://vikingfile.com/f/wR3fvsPvHJ",
     });
@@ -122,7 +122,7 @@ describe("deriveServers", () => {
       {
         label: "VikingFile",
         src: "https://vikingfile.com/f/wR3fvsPvHJ",
-        type: "iframe",
+        type: "link",
       },
     ]);
   });
